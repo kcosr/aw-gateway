@@ -85,7 +85,7 @@ elif action == "run":
         "Config": {"Labels": labels},
     }
     if resources:
-        container_resources.after_start(args, container)
+        container_resources.after_start(kind, args, container)
     if Path("signal-run").exists():
         import signal
         if Path("signal-run").read_text() == "created":
@@ -120,7 +120,7 @@ elif action == "start":
     assert container is not None and args[-1] == container["Id"]
     container["State"] = {"Status": "running", "Running": True, "Pid": 1234}
     if resources:
-        container_resources.after_start(args, container)
+        container_resources.after_start(kind, args, container)
     file.write_text(json.dumps(container))
 elif action in ("stop", "rm"):
     with Path("actions").open("a") as log:

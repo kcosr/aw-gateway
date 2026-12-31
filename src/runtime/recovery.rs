@@ -258,8 +258,11 @@ mod tests {
             ),
         ] {
             let row = json!([{"Id":"id","Name":"name","State":state,"Config":{}}]);
-            let (_, actual) =
-                parse::parse_container_inspect(row.to_string().as_bytes(), "test").unwrap();
+            let (_, actual) = parse::parse_container_inspect(
+                row.to_string().as_bytes(),
+                ContainerRuntimeType::Podman,
+            )
+            .unwrap();
             assert_eq!(actual, expected, "{state}");
         }
     }

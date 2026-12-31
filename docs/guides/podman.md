@@ -47,6 +47,39 @@ podman build \
   examples/podman
 ```
 
+## Check resource limits
+
+When using [CPU or memory limits](../resources.md#container-resource-limits)
+with rootless Podman, use a cgroup v2 session with the requested controllers
+delegated to the Podman user. A failed start can leave a stopped container
+without a live cgroup path. Test delegation under the same account with
+the image built above, even if Gateway rolled back the start.
+
+```bash
+podman run --rm --pull=never --network=none --userns=keep-id \
+  --cpu-period 100000 --cpu-quota 100100 --memory 512m \
+  localhost/aw-gateway/ubuntu-base:latest \
+  cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max
+```
+
+For these limits of 1.001 CPUs and 512 MiB, expect `100100 100000` and
+`536870912`. A guest can report `0::/` in `/proc/self/cgroup` even when
+both limits are applied.
+
+For a running container, set `name` to its Podman name or ID. The second
+command assumes a private cgroup v2 namespace and an image with `cat`.
+
+```bash
+podman inspect --format '{{.HostConfig.CgroupManager}} {{.State.CgroupPath}}' "$name"
+podman exec "$name" cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max
+```
+
+If a running container shares its caller's cgroup, save its files with
+`podman cp` before removing it. Correct the host's delegation or run
+from a delegated systemd user session, then start a fresh instance.
+[Check the limits](../resources.md#check-limits-and-recover-files) before
+resuming work.
+
 ## Run without SSH
 
 The runtime-exec example uses root in the container. With rootless

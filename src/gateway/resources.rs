@@ -154,7 +154,7 @@ impl Selection {
             "container resource record missing or changed. Inspect the instance before using remove"
         );
         inspect.verify_resources(self.limits).context(
-            "container resource limits could not be verified. Check engine support and use remove to discard an unadmitted container"
+            "container resource limits could not be verified. Check engine support and save any needed files before using remove"
         )
     }
 }

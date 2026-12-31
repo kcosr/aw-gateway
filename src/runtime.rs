@@ -1161,6 +1161,17 @@ fn command_output_text(output: &std::process::Output) -> String {
     }
 }
 
+impl ContainerRuntimeType {
+    fn runtime_label(self) -> &'static str {
+        match self {
+            ContainerRuntimeType::Podman => "podman",
+            ContainerRuntimeType::Docker => "docker",
+            ContainerRuntimeType::Colima => "colima/docker",
+            ContainerRuntimeType::AppleContainer => "apple container",
+        }
+    }
+}
+
 impl ContainerRuntime {
     pub fn from_config(cfg: &RuntimeConfig, user: &str, home: &Path) -> anyhow::Result<Self> {
         let program = cfg
@@ -1425,7 +1436,7 @@ impl ContainerRuntime {
         let (inspect, state) = if self.kind == ContainerRuntimeType::AppleContainer {
             parse::parse_apple_container_inspect(&output.stdout, self.runtime_label())?
         } else {
-            parse::parse_container_inspect(&output.stdout, self.runtime_label())?
+            parse::parse_container_inspect(&output.stdout, self.kind)?
         };
         anyhow::ensure!(
             !inspect.id.is_empty()
@@ -2485,12 +2496,7 @@ impl ContainerRuntime {
     }
 
     fn runtime_label(&self) -> &'static str {
-        match self.kind {
-            ContainerRuntimeType::Podman => "podman",
-            ContainerRuntimeType::Docker => "docker",
-            ContainerRuntimeType::Colima => "colima/docker",
-            ContainerRuntimeType::AppleContainer => "apple container",
-        }
+        self.kind.runtime_label()
     }
 
     fn list_command_label(&self) -> &'static str {
@@ -4037,7 +4043,7 @@ esac
 
     #[test]
     fn parse_container_inspect_requires_one_result() {
-        let err = parse::parse_container_inspect(b"[]", "podman").unwrap_err();
+        let err = parse::parse_container_inspect(b"[]", ContainerRuntimeType::Podman).unwrap_err();
         assert_eq!(
             err.to_string(),
             "podman inspect returned 0 containers; expected one"
@@ -4050,7 +4056,7 @@ esac
   "State": {"Running": true, "Pid": 42},
   "Config": {"Labels": {"io.aw-gateway.target": "default"}}
 }]"#,
-            "podman",
+            ContainerRuntimeType::Podman,
         )
         .unwrap();
         assert_eq!(one.id, "abc");
@@ -4072,7 +4078,7 @@ esac
     "Config": {"Labels": {}}
   }
 ]"#,
-            "podman",
+            ContainerRuntimeType::Podman,
         )
         .unwrap_err();
         assert_eq!(

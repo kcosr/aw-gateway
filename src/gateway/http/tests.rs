@@ -2150,7 +2150,7 @@ required = true
         )
         .replace(
             r#""Config":{"Labels""#,
-            r#""HostConfig":{"NanoCpus":2000000000},"Config":{"Labels""#,
+            r#""HostConfig":{"CgroupManager":"systemd","NanoCpus":2000000000},"Config":{"Labels""#,
         );
     write_fake_runtime(&engine, &script);
     let app = app_for_config(config);

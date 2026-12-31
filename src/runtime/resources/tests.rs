@@ -228,17 +228,101 @@ fn linux(host: &str) -> ContainerInspect {
         r#"[{{"Id":"unique","Name":"instance","State":{{"Running":false,"Status":"exited"}},
         "Config":{{"Labels":{{"{CONTAINER_RESOURCE_LABEL}":"kept"}}}},"HostConfig":{host}}}]"#
     );
-    let (inspect, state) = parse::parse_container_inspect(data.as_bytes(), "podman").unwrap();
+    let (inspect, state) = parse::parse_container_inspect(data.as_bytes(), Podman).unwrap();
     assert_eq!(state, InstanceState::Exited);
     assert_eq!(inspect.config.labels[CONTAINER_RESOURCE_LABEL], "kept");
     inspect
+}
+
+fn cgroup_inspect(
+    kind: ContainerRuntimeType,
+    manager: Option<Value>,
+    path: Option<Value>,
+) -> ContainerInspect {
+    let mut row = json!({
+        "Id": "a".repeat(64),
+        "Name": "instance",
+        "State": {"Running":true, "Status":"running"},
+        "Config":{"Labels":{(CONTAINER_RESOURCE_LABEL):"kept"}},
+        "HostConfig":{"CpuPeriod":100000,"CpuQuota":100100,"NanoCpus":1001000000,"Memory":4294967296u64}
+    });
+    if let Some(manager) = manager {
+        row["HostConfig"]["CgroupManager"] = manager;
+    }
+    if let Some(path) = path {
+        row["State"]["CgroupPath"] = path;
+    }
+    let data = serde_json::to_vec(&[row]).unwrap();
+    parse::parse_container_inspect(&data, kind).unwrap().0
+}
+
+#[test]
+fn cgroupfs_requires_the_full_container_id_in_a_path_component() {
+    let id = "a".repeat(64);
+    let inspect = |path| cgroup_inspect(Podman, Some(json!("cgroupfs")), path);
+    for path in [
+        format!("/{id}"),
+        format!("/user.slice/{id}/init.scope"),
+        format!("/libpod-{id}"),
+        format!("/parent/libpod-payload-{id}/container"),
+    ] {
+        inspect(Some(json!(path))).verify_resources(BOTH).unwrap();
+    }
+    for path in [
+        None,
+        Some(Value::Null),
+        Some(json!({"private-canary":42})),
+        Some(json!("")),
+        Some(json!("/")),
+        Some(json!("/runner")),
+        Some(json!(id)),
+        Some(json!(format!("/{}", "b".repeat(64)))),
+        Some(json!(format!("/other-{id}"))),
+        Some(json!(format!("/{id}a"))),
+        Some(json!(format!("/{}", &id[..12]))),
+        Some(json!(format!("/{id}/../runner"))),
+    ] {
+        let current = inspect(path);
+        for limits in [CPU, MEMORY, BOTH] {
+            let err = current.verify_resources(limits).unwrap_err();
+            assert!(err.to_string().contains("dedicated container cgroup"));
+            assert!(!err.to_string().contains("private-canary"));
+        }
+        current.verify_resources(NEITHER).unwrap();
+    }
+}
+
+#[test]
+fn only_running_podman_needs_a_known_manager_and_only_cgroupfs_needs_a_path() {
+    for manager in [
+        None,
+        Some(Value::Null),
+        Some(json!("other")),
+        Some(json!(42)),
+    ] {
+        cgroup_inspect(Podman, manager, None)
+            .verify_resources(BOTH)
+            .unwrap_err();
+    }
+    for (kind, manager) in [
+        (Podman, "systemd"),
+        (Docker, "cgroupfs"),
+        (Colima, "cgroupfs"),
+    ] {
+        cgroup_inspect(kind, Some(json!(manager)), None)
+            .verify_resources(BOTH)
+            .unwrap();
+    }
+    linux(r#"{"CgroupManager":"cgroupfs","NanoCpus":1001000000}"#)
+        .verify_resources(CPU)
+        .unwrap();
 }
 
 #[test]
 fn unlabelled_inspect_does_not_collect_native_evidence() {
     let data = br#"[{"Id":"unique","Name":"instance","State":{"Running":true},
         "Config":{},"HostConfig":{"Memory":4294967296}}]"#;
-    let (inspect, _) = parse::parse_container_inspect(data, "docker").unwrap();
+    let (inspect, _) = parse::parse_container_inspect(data, Docker).unwrap();
     inspect.verify_resources(MEMORY).unwrap_err();
     let data = br#"[{"configuration":{"id":"worker","resources":{"memoryInBytes":4294967296}},
         "status":"running"}]"#;

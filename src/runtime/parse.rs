@@ -1,6 +1,6 @@
 use super::resources::ObservedResources;
 use super::{ContainerConfig, ContainerInspect, ContainerState, InstanceState, ManagedContainer};
-use crate::config::{CONTAINER_NETWORK_LABEL, CONTAINER_RESOURCE_LABEL};
+use crate::config::{CONTAINER_NETWORK_LABEL, CONTAINER_RESOURCE_LABEL, ContainerRuntimeType};
 use anyhow::Context;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -275,9 +275,9 @@ fn inspect_row<'a, T: Deserialize<'a>>(stdout: &'a [u8], runtime_label: &str) ->
 
 pub(super) fn parse_container_inspect(
     stdout: &[u8],
-    runtime_label: &str,
+    kind: ContainerRuntimeType,
 ) -> anyhow::Result<(ContainerInspect, InstanceState)> {
-    let raw: ContainerInspectRaw = inspect_row(stdout, runtime_label)?;
+    let raw: ContainerInspectRaw = inspect_row(stdout, kind.runtime_label())?;
     let state = if raw.state.status.eq_ignore_ascii_case("removing") {
         InstanceState::Removing
     } else if raw.state.paused || raw.state.restarting {
@@ -286,19 +286,20 @@ pub(super) fn parse_container_inspect(
         InstanceState::classify(raw.state.details.running, &raw.state.status)
     };
     let inspect = ContainerInspect {
-        id: raw.id,
         name: raw.name.trim_start_matches('/').to_string(),
-        state: raw.state.details,
         observed_network: if raw.config.labels.contains_key(CONTAINER_NETWORK_LABEL) {
             super::network::linux(stdout)
         } else {
             None
         },
         observed_resources: if raw.config.labels.contains_key(CONTAINER_RESOURCE_LABEL) {
-            ObservedResources::linux(stdout)
+            let running_podman = kind == ContainerRuntimeType::Podman && raw.state.details.running;
+            ObservedResources::linux(stdout, running_podman.then_some(raw.id.as_str()))
         } else {
             ObservedResources::default()
         },
+        id: raw.id,
+        state: raw.state.details,
         config: raw.config,
     };
     Ok((inspect, state))

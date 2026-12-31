@@ -190,6 +190,7 @@ impl<'de> Deserialize<'de> for Reading {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ObservedResources {
+    unverified_cgroup: bool,
     cpu: Option<Cpu>,
     memory: Reading,
 }
@@ -237,12 +238,44 @@ impl Cpu {
     }
 }
 
+// Rootless Podman with cgroupfs can report the requested limits even if
+// the runtime left the container in its caller's cgroup. Require the full
+// container ID in a component of the engine's path, allowing child cgroups.
+fn dedicated_cgroup(state: &RawValue, id: &str) -> bool {
+    #[derive(Deserialize)]
+    struct State {
+        #[serde(rename = "CgroupPath")]
+        path: String,
+    }
+    let Some(State { path }) = parse_object(state.get().as_bytes()) else {
+        return false;
+    };
+    let Some(relative) = path.strip_prefix('/') else {
+        return false;
+    };
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let mut found = false;
+    for part in relative.split('/') {
+        if matches!(part, "" | "." | "..") || part.contains('\0') {
+            return false;
+        }
+        found |= part == id
+            || part.strip_prefix("libpod-") == Some(id)
+            || part.strip_prefix("libpod-payload-") == Some(id);
+    }
+    found
+}
+
 impl ObservedResources {
     // A separate, selective decode preserves identity, state and labels even
     // when the engine reports malformed or duplicate resource fields.
-    pub(super) fn linux(stdout: &[u8]) -> Self {
+    pub(super) fn linux(stdout: &[u8], running_podman_id: Option<&str>) -> Self {
         #[derive(Deserialize)]
-        struct Row {
+        struct Row<'a> {
+            #[serde(borrow, rename = "State")]
+            state: &'a RawValue,
             #[serde(rename = "HostConfig", deserialize_with = "object")]
             host: Host,
         }
@@ -258,8 +291,9 @@ impl ObservedResources {
             memory: Reading,
             #[serde(default = "default_cgroups")]
             cgroups: String,
+            cgroup_manager: Value,
         }
-        let Ok([Row { host }]) = serde_json::from_slice::<[Row; 1]>(stdout) else {
+        let Ok([Row { host, state }]) = serde_json::from_slice::<[Row; 1]>(stdout) else {
             return Self::default();
         };
         // Podman may report disabled cgroups alongside nonzero settings.
@@ -271,6 +305,13 @@ impl ObservedResources {
             return Self::default();
         }
         Self {
+            unverified_cgroup: running_podman_id.is_some_and(|id| {
+                match host.cgroup_manager.as_str() {
+                    Some("systemd") => false,
+                    Some("cgroupfs") => !dedicated_cgroup(state, id),
+                    _ => true,
+                }
+            }),
             cpu: Some(Cpu::Linux {
                 period: host.cpu_period,
                 quota: host.cpu_quota,
@@ -301,6 +342,7 @@ impl ObservedResources {
             return Self::default();
         };
         Self {
+            unverified_cgroup: false,
             cpu: Some(Cpu::Apple(configuration.resources.cpus)),
             memory: configuration.resources.memory_in_bytes,
         }
@@ -309,6 +351,13 @@ impl ObservedResources {
 
 impl ContainerInspect {
     pub(crate) fn verify_resources(&self, limits: ContainerLimits) -> Result<()> {
+        if limits.cpu_limit_milli.is_none() && limits.memory_limit_mib.is_none() {
+            return Ok(());
+        }
+        ensure!(
+            !self.observed_resources.unverified_cgroup,
+            "cannot verify a dedicated container cgroup. Check the Podman cgroup manager and delegation of the requested controllers"
+        );
         if let Some(cpu) = limits.cpu_limit_milli {
             ensure!(
                 self.observed_resources

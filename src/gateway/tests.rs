@@ -1480,7 +1480,7 @@ async fn resource_recheck_keeps_the_label_error_and_refuses_cleanup() {
     let write = |labels: &BTreeMap<String, String>| {
         let rows = serde_json::json!([{
             "Id":"id", "Name":runtime.identity.container_name, "State":{"Running":true},
-            "Config":{"Labels":labels}, "HostConfig":{"NanoCpus":2000000000}
+            "Config":{"Labels":labels}, "HostConfig":{"CgroupManager":"systemd","NanoCpus":2000000000}
         }]);
         std::fs::write(&data, rows.to_string()).unwrap();
     };
