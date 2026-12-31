@@ -78,7 +78,7 @@ impl ContainerAgentConfig {
                 self.access_flow_execution_context.as_deref(),
             )?;
         }
-        self.validate_common(ServiceUserTemplateMode::GatewayManaged)
+        self.validate_common(ServiceConfigSource::Gateway)
     }
 
     pub fn validate_agent_file(&self) -> anyhow::Result<()> {
@@ -102,13 +102,10 @@ impl ContainerAgentConfig {
                 self.access_flow_execution_context.as_deref(),
             )?;
         }
-        self.validate_common(ServiceUserTemplateMode::Literal)
+        self.validate_common(ServiceConfigSource::AgentFile)
     }
 
-    fn validate_common(
-        &self,
-        service_user_template_mode: ServiceUserTemplateMode,
-    ) -> anyhow::Result<()> {
+    fn validate_common(&self, source: ServiceConfigSource) -> anyhow::Result<()> {
         validate_service_catalog_path(self.service_catalog.as_deref())?;
         if self.start_services_after_post_start_host
             && (!self.enabled
@@ -169,7 +166,7 @@ impl ContainerAgentConfig {
             .as_ref()
             .and_then(|relay| relay.presentation.environment_variable());
         for service in &self.services {
-            service.validate(service_user_template_mode)?;
+            service.validate(source)?;
             if let Some(source) = presentation_source {
                 validate_service_presentation_source(service, source)?;
             }
@@ -282,9 +279,9 @@ fn validate_service_presentation_source(
 }
 
 #[derive(Debug, Clone, Copy)]
-enum ServiceUserTemplateMode {
-    GatewayManaged,
-    Literal,
+enum ServiceConfigSource {
+    Gateway,
+    AgentFile,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -367,7 +364,7 @@ impl ContainerAgentConfigInput {
         validate_service_catalog_path(self.service_catalog.as_deref())?;
         let mut names = BTreeSet::new();
         for service in &self.services {
-            service.validate(ServiceUserTemplateMode::GatewayManaged)?;
+            service.validate(ServiceConfigSource::Gateway)?;
             if !names.insert(service.name.clone()) {
                 anyhow::bail!("duplicate container_agent service {:?}", service.name);
             }
@@ -542,6 +539,9 @@ pub struct ServiceConfig {
     pub user: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enablement: Option<ServiceEnablement>,
+    /// Gateway consumes this setting before rendering the guest configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve_core_limit: Option<bool>,
     pub command: Vec<String>,
     pub cwd: Option<String>,
     #[serde(default)]
@@ -565,6 +565,7 @@ impl std::fmt::Debug for ServiceConfig {
             .field("required", &self.required)
             .field("user", &self.user)
             .field("enablement", &self.enablement)
+            .field("preserve_core_limit", &self.preserve_core_limit)
             .field("command", &self.command)
             .field("cwd", &self.cwd)
             .field("restart", &self.restart)
@@ -580,15 +581,33 @@ impl std::fmt::Debug for ServiceConfig {
 }
 
 impl ServiceConfig {
-    fn validate(&self, user_template_mode: ServiceUserTemplateMode) -> anyhow::Result<()> {
+    pub(crate) fn is_container_sshd(&self) -> bool {
+        self.name == "container-sshd"
+    }
+
+    fn validate(&self, source: ServiceConfigSource) -> anyhow::Result<()> {
         validate_name("service", &self.name)?;
+        if let Some(preserve) = self.preserve_core_limit {
+            anyhow::ensure!(
+                matches!(source, ServiceConfigSource::Gateway),
+                "service {:?} preserve_core_limit is only supported in Gateway configuration",
+                self.name
+            );
+            anyhow::ensure!(
+                !self.is_container_sshd(),
+                "container-sshd cannot set preserve_core_limit. Use preserve_ssh_core_limit on the target"
+            );
+            if preserve {
+                self.validate_core_limit()?;
+            }
+        }
         if self.enablement.is_some() && self.required {
             anyhow::bail!(
                 "user-toggleable service {:?} must set required = false",
                 self.name
             );
         }
-        validate_service_user(&self.user, user_template_mode)?;
+        validate_service_user(&self.user, source)?;
         validate_command("service.command", &self.command)?;
         for dep in &self.depends_on {
             if dep == REMOVED_LOCAL_FLOW_RELAY_NODE {
@@ -652,6 +671,15 @@ impl ServiceConfig {
         self.env
             .get("AW_IDENTITY_TOKEN")
             .is_some_and(EnvValue::is_canonical_identity_inheritance)
+    }
+
+    pub(crate) fn validate_core_limit(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.needs_identity_token(),
+            "service {:?} cannot preserve the core limit while inheriting the deployment identity",
+            self.name
+        );
+        Ok(())
     }
 }
 
@@ -1144,10 +1172,8 @@ fn map_relay_plan_error(error: AccessFlowRelayPlanError) -> anyhow::Error {
     anyhow::anyhow!("invalid container_agent.access_flow_relay: {error}")
 }
 
-fn validate_service_user(user: &str, template_mode: ServiceUserTemplateMode) -> anyhow::Result<()> {
-    if user == SERVICE_USER_TEMPLATE
-        && matches!(template_mode, ServiceUserTemplateMode::GatewayManaged)
-    {
+fn validate_service_user(user: &str, source: ServiceConfigSource) -> anyhow::Result<()> {
+    if user == SERVICE_USER_TEMPLATE && matches!(source, ServiceConfigSource::Gateway) {
         return Ok(());
     }
     validate_name("service.user", user)

@@ -71,6 +71,8 @@ impl Runtime {
     ) -> anyhow::Result<()> {
         let vars = self.vars(None);
         for service in &mut container_agent.services {
+            // Only the entrypoint argv carries core-limit authority into the guest.
+            service.preserve_core_limit = None;
             if service.user == crate::config::SERVICE_USER_TEMPLATE {
                 service.user = template::render(&service.user, &vars)?;
             }
@@ -83,7 +85,7 @@ impl Runtime {
         container_agent: &mut crate::config::ContainerAgentConfig,
     ) -> anyhow::Result<()> {
         for service in &mut container_agent.services {
-            if service.name != "container-sshd" {
+            if !service.is_container_sshd() {
                 continue;
             }
             let authorized_keys_file = self

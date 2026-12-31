@@ -48,6 +48,9 @@ mode = "fixed"
 name = "{image_slug}"
 stop_when_idle = true
 remove_on_stop = false
+# Allow the entire managed SSH tree to raise its soft core limit. Changing
+# this requires recreation. See docs/services.md#core-limits-for-development.
+# preserve_ssh_core_limit = true
 
 [targets.ubuntu.local_ssh]
 mode = "listen"

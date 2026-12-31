@@ -62,6 +62,7 @@ Set `cwd` for a working directory and `env` for the [service environment](#servi
 | `restart_backoff`, `restart_backoff_max` | `2s`, `30s` | Initial and maximum restart delays. |
 | `startup_timeout` | `10s` | Health grace period after starting the process. Time waiting for dependencies is separate. |
 | `shutdown_timeout` | `10s` | Grace after SIGTERM before forcing the child to stop. |
+| `preserve_core_limit` | `false` | Keep the inherited hard [core limit](#core-limits-for-development) for the service and its children. Gateway configuration only. |
 
 Use process, TCP or HTTP health checks. HTTP checks can require status
 codes and top-level JSON field matches.
@@ -77,6 +78,64 @@ Service processes default `HOME` to the configured user's passwd home and
 Explicit service `env` entries override these defaults. These environment
 values do not change the process user, its configured working directory, or
 the marker location described below.
+
+## Core limits for development
+
+By default the Linux agent sets both soft and hard `RLIMIT_CORE` to zero
+for all supervised services. To let developers raise the soft limit up to
+the runtime's hard limit, choose either or both settings on a trusted
+development target. This example assumes the SSH service above and a
+worker installed in the image.
+
+```toml
+[targets.dev]
+preserve_ssh_core_limit = true
+
+[[targets.dev.container_agent.services]]
+name = "worker"
+user = "{container_user}"
+command = ["/usr/local/bin/worker"]
+preserve_core_limit = true
+```
+
+- The SSH setting covers the entire `container-sshd` tree, including the
+  daemon, interactive sessions, commands and transfers. Use only the target
+  setting for that name. It has no effect without an SSH endpoint.
+- A worker started by the agent needs its own setting, even on an SSH
+  target. Selection includes currently disabled services and survives
+  restarts. A service that inherits the [deployment identity](access-flow.md#identity-tokens)
+  cannot opt in. Review other secrets the process can access.
+- Selected services start with soft zero. Bootstrap steps and other
+  services always start with both limits zero. Direct `aw-gateway run`,
+  `shell` and launch commands keep both limits supplied by the engine.
+
+Check the actual limits separately in each process tree. Login scripts,
+PAM and applications can change them. With a positive hard limit, the
+second command below enables core files for just one program in Bash.
+
+```bash
+grep 'Max core file size' /proc/self/limits
+(ulimit -S -c hard && exec ./my-app)
+```
+
+A zero hard limit stays zero and the agent logs a warning if asked to
+preserve it. For Docker or Podman you can request a ceiling at creation.
+This example requests 1 GiB for the container, including direct execs.
+Keep any other required arguments in the same array. Rootless runtimes
+may reject a value above the caller's hard limit.
+
+```toml
+[targets.dev.runtime]
+extra_run_args = ["--ulimit", "core=0:1073741824"]
+```
+
+**Save your work before changing the selection.** Follow the
+[recreation steps](deployment.md#changing-core-limits) for an existing
+container. The settings grant permission to adjust a limit. Actual
+[core files](https://man7.org/linux/man-pages/man5/core.5.html) also
+depend on the kernel's `core_pattern` and a writable destination. A piped
+collector can ignore `RLIMIT_CORE`. Keep dumps private, limit disk usage
+and plan for deletion. Gateway leaves storage and kernel settings alone.
 
 ## User-controlled optional services
 

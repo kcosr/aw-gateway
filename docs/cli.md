@@ -189,12 +189,12 @@ optional target and SSH `status` always prints JSON.
 ```text
 aw-container-agent [--config PATH] [--log-level LEVEL] config validate
 aw-container-agent [--config PATH] [--log-level LEVEL] config init [path] [--force]
-aw-container-agent [--config PATH] [--log-level LEVEL] run
+aw-container-agent [--preserve-core-for NAME[,NAME...]] [--config PATH] [--log-level LEVEL] run
 aw-container-agent service [--catalog PATH] list
 aw-container-agent service [--catalog PATH] status NAME
 aw-container-agent service [--catalog PATH] enable NAME
 aw-container-agent service [--catalog PATH] disable NAME
-aw-container-bootstrap [--config PATH] [--bootstrap-config PATH] [--log-level LEVEL]
+aw-container-bootstrap [--preserve-core-for NAME[,NAME...]] [--config PATH] [--bootstrap-config PATH] [--log-level LEVEL]
 aw-ssh-command-filter --config PATH
 ```
 
@@ -210,6 +210,13 @@ agent help and `-V` or `--version` for its version.
 steps before executing the agent. Both programs accept `AW_CONTAINER_AGENT_CONFIG`
 and `AW_CONTAINER_AGENT_LOG_LEVEL`. Bootstrap also accepts
 `AW_CONTAINER_BOOTSTRAP_CONFIG` for the rendered bootstrap file.
+
+For standalone Linux startup, put `--preserve-core-for` first, followed
+by a separate comma-separated list of unique service names in ASCII order.
+For example, `aw-container-agent --preserve-core-for worker --config agent.toml run`.
+Bootstrap forwards the option to the agent. The agent checks the names
+against its configuration at startup. Use [the Gateway settings](services.md#core-limits-for-development)
+on managed targets. Neither guest configuration file accepts those settings.
 
 `aw-ssh-command-filter` is a container SSHD `ForceCommand` helper. Its
 required `--config` selects the SSH transfer policy.

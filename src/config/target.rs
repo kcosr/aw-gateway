@@ -8,7 +8,7 @@ use super::steps::{
 use super::validation::*;
 use super::{
     ContainerAgentConfig, ContainerAgentConfigInput, ContainerResources, ContainerRuntimeType,
-    LaunchVarConfig, validate_container_resource_args,
+    LaunchVarConfig, ServiceConfig, validate_container_resource_args,
 };
 use crate::context::{ContextVarConfig, RuntimeContext};
 use crate::template;
@@ -327,6 +327,7 @@ pub struct TargetConfigInput {
     #[serde(default, rename = "use")]
     pub use_templates: Vec<String>,
     pub network_enabled: Option<bool>,
+    pub preserve_ssh_core_limit: Option<bool>,
     #[serde(default, deserialize_with = "container_resources")]
     pub resources: Option<ContainerResourcesInput>,
     #[serde(default, deserialize_with = "target_vars")]
@@ -415,9 +416,12 @@ impl TargetConfigInput {
         }
     }
 
-    // A repeated ancestor must never widen a menu or restore networking.
+    // A repeated ancestor must never widen a menu or restore a disabled policy.
     pub(super) fn overlay_creation_policy(mut self, later: &Self) -> anyhow::Result<Self> {
         self.network_enabled = later.network_enabled.or(self.network_enabled);
+        self.preserve_ssh_core_limit = later
+            .preserve_ssh_core_limit
+            .or(self.preserve_ssh_core_limit);
         if let Some(resources) = &later.resources {
             self.resources.get_or_insert_default().overlay(resources);
         }
@@ -581,7 +585,7 @@ impl TargetConfigInput {
             container_agent.ssh_bridge = None;
             container_agent
                 .services
-                .retain(|service| service.name != "container-sshd");
+                .retain(|service| !service.is_container_sshd());
         }
     }
 
@@ -604,12 +608,11 @@ impl TargetConfigInput {
                 "access.method = \"runtime_exec\" must not be configured in the same layer as enabled container_agent.ssh_bridge"
             );
         }
-        if self.container_agent.as_ref().is_some_and(|agent| {
-            agent
-                .services
-                .iter()
-                .any(|service| service.name == "container-sshd")
-        }) {
+        if self
+            .container_agent
+            .as_ref()
+            .is_some_and(|agent| agent.services.iter().any(ServiceConfig::is_container_sshd))
+        {
             anyhow::bail!(
                 "access.method = \"runtime_exec\" must not be configured in the same layer as container_agent service \"container-sshd\""
             );
@@ -783,6 +786,7 @@ impl TargetConfigInput {
         let container_agent = self.container_agent.unwrap_or_default().into_effective()?;
         Ok(TargetConfig {
             network_enabled: self.network_enabled,
+            preserve_ssh_core_limit: self.preserve_ssh_core_limit.unwrap_or(false),
             resources: self
                 .resources
                 .map(|limits| limits.bind(kind, self.vars.unwrap_or_default()))
@@ -835,6 +839,8 @@ pub struct TargetConfig {
     pub image: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_ssh_core_limit: bool,
     // Derived from authored vars and resource slots, exposed only by local discovery.
     #[serde(skip)]
     pub resources: Option<ContainerResources>,
@@ -871,6 +877,51 @@ pub struct TargetConfig {
 }
 
 impl TargetConfig {
+    pub(crate) fn ssh_backend(&self) -> LocalSshBackend {
+        self.local_ssh
+            .as_ref()
+            .map(|local_ssh| local_ssh.backend)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn ssh_endpoint_configured(&self) -> bool {
+        if self.access.method != TargetAccessMethod::Ssh {
+            return false;
+        }
+        match self.ssh_backend() {
+            LocalSshBackend::Socket => self
+                .container_agent
+                .ssh_bridge
+                .as_ref()
+                .is_some_and(|bridge| self.container_agent.enabled && bridge.enabled),
+            LocalSshBackend::PublishedPort => true,
+        }
+    }
+
+    fn preserve_sshd_core_limit(&self) -> bool {
+        self.preserve_ssh_core_limit && self.ssh_endpoint_configured()
+    }
+
+    /// Include marker-controlled services even when they are currently disabled.
+    pub(crate) fn core_limit_services(&self) -> Vec<&str> {
+        let preserve_sshd = self.preserve_sshd_core_limit();
+        let mut names: Vec<_> = self
+            .container_agent
+            .services
+            .iter()
+            .filter(|service| {
+                if service.is_container_sshd() {
+                    preserve_sshd
+                } else {
+                    service.preserve_core_limit == Some(true)
+                }
+            })
+            .map(|service| service.name.as_str())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
     pub fn validate(&self, target_name: &str) -> anyhow::Result<()> {
         if let Some(resources) = &self.resources {
             validate_container_resource_args(resources.kind, &self.runtime.extra_run_args)
@@ -1067,6 +1118,17 @@ impl TargetConfig {
         }
         self.container_agent.validate_gateway()?;
         self.container_ssh.validate()?;
+        if self.preserve_sshd_core_limit() {
+            let sshd = self
+                .container_agent
+                .services
+                .iter()
+                .find(|service| service.is_container_sshd())
+                .with_context(|| format!(
+                    "target {target_name:?} preserve_ssh_core_limit requires the container-sshd service for a configured SSH endpoint"
+                ))?;
+            sshd.validate_core_limit()?;
+        }
         if self.access.method == TargetAccessMethod::RuntimeExec {
             if self.container_agent.needs_identity_token() {
                 anyhow::bail!(
@@ -1092,7 +1154,7 @@ impl TargetConfig {
                 .container_agent
                 .services
                 .iter()
-                .any(|service| service.name == "container-sshd")
+                .any(ServiceConfig::is_container_sshd)
             {
                 anyhow::bail!(
                     "target {target_name:?} access.method = \"runtime_exec\" cannot define container_agent service \"container-sshd\""

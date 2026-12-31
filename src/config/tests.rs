@@ -2,6 +2,7 @@ use super::*;
 use access_identity::{IdentityPresentation, SensitiveBearer};
 use std::time::Duration;
 
+mod core_limits;
 mod networking;
 
 #[test]

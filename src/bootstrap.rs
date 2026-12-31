@@ -1,6 +1,7 @@
 use crate::cli::BootstrapArgs;
 use crate::config::{ContainerBootstrapFile, RenderedContainerBootstrapStep, parse_duration};
 use crate::fileutil::{self, AtomicWritePolicy};
+use crate::process_security::{PRESERVE_CORE_FOR, child_command};
 use crate::unix_account::passwd_by_name;
 use anyhow::Context;
 use std::ffi::CString;
@@ -26,7 +27,7 @@ pub fn run(args: BootstrapArgs) -> anyhow::Result<()> {
     for step in &cfg.steps {
         run_step(step, &cfg)?;
     }
-    exec_agent(&cfg)
+    exec_agent(&cfg, &args.preserve_core_for)
 }
 
 fn prepare_identity(cfg: &ContainerBootstrapFile) -> anyhow::Result<()> {
@@ -208,7 +209,7 @@ fn run_step(
     step: &RenderedContainerBootstrapStep,
     cfg: &ContainerBootstrapFile,
 ) -> anyhow::Result<()> {
-    let mut command = Command::new(&step.command[0]);
+    let mut command = child_command(&step.command[0], 0);
     command.args(&step.command[1..]);
     command.env_clear();
     command.env(
@@ -306,8 +307,15 @@ fn run_with_timeout(
     }
 }
 
-fn exec_agent(cfg: &ContainerBootstrapFile) -> anyhow::Result<()> {
-    let err = Command::new(&cfg.agent_program)
+fn exec_agent(cfg: &ContainerBootstrapFile, preserve_core_for: &[String]) -> anyhow::Result<()> {
+    // This replaces the supervisor itself, retaining its limits across exec.
+    let mut command = Command::new(&cfg.agent_program);
+    if !preserve_core_for.is_empty() {
+        command
+            .arg(PRESERVE_CORE_FOR)
+            .arg(preserve_core_for.join(","));
+    }
+    let err = command
         .arg("--config")
         .arg(&cfg.agent_config)
         .arg("run")
@@ -465,7 +473,7 @@ mod tests {
 
     #[test]
     fn run_with_timeout_kills_hung_step() {
-        let mut command = Command::new("sh");
+        let mut command = child_command("sh", 0);
         command.args(["-c", "sleep 5"]);
         let err = run_with_timeout(command, Duration::from_millis(200)).unwrap_err();
         assert!(err.to_string().contains("timed out"));

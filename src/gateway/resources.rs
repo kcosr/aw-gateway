@@ -4,14 +4,15 @@ use super::Runtime;
 use super::lifecycle::ContainerReadinessPlan;
 use super::ops::resolve_target_vars;
 use crate::config::{
-    CONTAINER_NETWORK_LABEL, CONTAINER_RESOURCE_LABEL as LABEL, ContainerLimits,
-    ContainerResources, ContainerRuntimeType, validate_container_resource_args,
+    CONTAINER_CORE_SERVICES_LABEL, CONTAINER_NETWORK_LABEL, CONTAINER_RESOURCE_LABEL as LABEL,
+    ContainerLimits, ContainerResources, ContainerRuntimeType, validate_container_resource_args,
     validate_target_var_name,
 };
 use crate::runtime::ContainerInspect;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -158,6 +159,25 @@ impl Selection {
     }
 }
 
+// The engine retains entrypoint arguments across stop/start. Record the same
+// selection in a comma-free label so text inventory can parse it unambiguously.
+#[derive(Debug)]
+pub(super) struct CoreServices {
+    pub(super) names: String,
+    pub(super) digest: String,
+}
+
+impl CoreServices {
+    pub(super) fn for_target(target: &crate::config::TargetConfig) -> Option<Self> {
+        let names = target.core_limit_services().join(",");
+        if names.is_empty() {
+            return None;
+        }
+        let digest = format!("{:x}", Sha256::digest(names.as_bytes()));
+        Some(Self { names, digest })
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Admission {
     selection: Option<Selection>,
@@ -177,6 +197,15 @@ impl fmt::Display for Refused {
 }
 
 impl Runtime {
+    pub(super) fn verify_core_services(&self, inspect: &ContainerInspect) -> Result<()> {
+        let expected = self.core_services.as_ref().map(|services| &services.digest);
+        ensure!(
+            inspect.config.labels.get(CONTAINER_CORE_SERVICES_LABEL) == expected,
+            "different core limit service selection (preserve_ssh_core_limit or preserve_core_limit). {RESTORE}"
+        );
+        Ok(())
+    }
+
     pub(super) fn verify_network(&self, inspect: &ContainerInspect) -> Result<()> {
         if let Some(enabled) = self.target.network_enabled {
             ensure!(
@@ -196,7 +225,8 @@ impl Runtime {
     /// satisfied by a running or stopped instance.
     pub(super) async fn admit_container(&self) -> Result<Option<Admission>> {
         let policy = self.target.resources.as_ref();
-        if policy.is_none() && self.target.network_enabled.is_none() {
+        if policy.is_none() && self.target.network_enabled.is_none() && self.core_services.is_none()
+        {
             return Ok(None);
         }
         let engine = &self.container_runtime;
@@ -221,6 +251,7 @@ impl Runtime {
             | ContainerReadinessPlan::ReuseRunning(current) => {
                 self.validate_labels(&current)?;
                 self.verify_network(&current)?;
+                self.verify_core_services(&current)?;
                 let selection = policy
                     .map(|p| Selection::existing(p, &current, engine.kind(), supplied))
                     .transpose()?;
@@ -247,7 +278,14 @@ impl Runtime {
             .await
             .and_then(super::readiness_plan);
         let Some(admission) = admission else {
-            return Ok((inspect?, None));
+            // Even a target without policies may still have an old grant.
+            let plan = inspect?;
+            if let ContainerReadinessPlan::StartStopped(current)
+            | ContainerReadinessPlan::ReuseRunning(current) = &plan
+            {
+                self.verify_core_services(current).context(Refused)?;
+            }
+            return Ok((plan, None));
         };
         // Add context so dispatch can still classify the underlying engine error.
         let plan = inspect.context(Refused)?;
@@ -266,6 +304,7 @@ impl Admission {
                 ensure!(self.instance.as_ref() == Some(&current.id), changed);
                 runtime.validate_labels(current)?;
                 runtime.verify_network(current)?;
+                runtime.verify_core_services(current)?;
                 let Some(selection) = &self.selection else {
                     return Ok(());
                 };

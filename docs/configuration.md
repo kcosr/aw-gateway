@@ -164,6 +164,11 @@ the example image.
   `entrypoint` and `agent_program` default to `aw-container-bootstrap`
   and `aw-container-agent` under `/opt/aw-gateway/bin/` in the container.
   With the agent disabled, Gateway runs `sleep infinity`.
+- `preserve_ssh_core_limit` defaults to `false`. With an SSH endpoint it
+  requires an agent service named `container-sshd`. Set `preserve_core_limit`
+  independently on other services. See [core limits for development](services.md#core-limits-for-development)
+  for Linux guests, including those managed from macOS. Both settings
+  apply only to container targets.
 - Use [guest networking](resources.md#guest-networking) to choose network
   access at creation and [container resource limits](resources.md#container-resource-limits)
   for optional CPU and memory ceilings. Omitting these settings keeps the
@@ -379,7 +384,8 @@ LANG = "C.UTF-8"
 - Gateway passes `container_env` when creating the container.
   `[targets.NAME.runtime].extra_run_args` supplies additional engine
   arguments at creation. Check [network and resource restrictions](resources.md)
-  before adding flags.
+  before adding flags. Gateway reserves the label
+  `io.aw-gateway.core-services.v1` even when no services opt in.
 - Gateway uses `session_env` for managed commands and writes it to the
   generated SSHD session environment snippet for the example SSH helper.
 - `session_env_inherit` copies named variables present in the Gateway
@@ -414,7 +420,7 @@ Gateway applies built-in defaults, `[target_defaults]`, templates listed
 in `use` from left to right, then the concrete container target. Templates
 can use other templates. Gateway resolves dependencies first and rejects
 cycles and unknown names. It can apply a common dependency more than once.
-For `network_enabled`, `resources` and `vars`, it applies each template
+For `network_enabled`, `resources`, `vars` and `preserve_ssh_core_limit`, it applies each template
 only once per target. Modal uses a separate template graph with the same
 once-per-target rule for all fields.
 

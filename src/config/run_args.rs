@@ -1,7 +1,19 @@
 //! Guard operator arguments before and after template rendering. Each
 //! policy reserves only its own options. Native inspection is still required.
-use super::{CONTAINER_NETWORK_LABEL, CONTAINER_RESOURCE_LABEL, ContainerRuntimeType};
-use anyhow::{Context, Result, bail, ensure};
+use super::{
+    CONTAINER_CORE_SERVICES_LABEL, CONTAINER_NETWORK_LABEL, CONTAINER_RESOURCE_LABEL,
+    ContainerRuntimeType,
+};
+use anyhow::{Result, bail, ensure};
+
+// Removing the last selection also requires the creation label to be absent.
+// Reserve the key even when there are no other container policies.
+pub(crate) fn validate_container_core_args(
+    kind: ContainerRuntimeType,
+    args: &[String],
+) -> Result<()> {
+    Policy::CoreServices.validate(kind, args)
+}
 
 pub fn validate_container_resource_args(kind: ContainerRuntimeType, args: &[String]) -> Result<()> {
     Policy::Resources.validate(kind, args)
@@ -17,13 +29,18 @@ pub(crate) fn validate_container_network_args(
 
 #[derive(Clone, Copy)]
 enum Policy {
+    CoreServices,
     Resources,
     Network(bool),
 }
 
 impl Policy {
     fn conflicts(self, flag: &str) -> bool {
+        if matches!(flag, "--" | "--label-file") {
+            return !matches!(self, Self::CoreServices);
+        }
         match self {
+            Self::CoreServices => false,
             Self::Resources => {
                 matches!(
                     flag,
@@ -65,6 +82,7 @@ impl Policy {
 
     fn validate(self, kind: ContainerRuntimeType, args: &[String]) -> Result<()> {
         let setting = match self {
+            Self::CoreServices => "core service selection",
             Self::Resources => "structured container resources",
             Self::Network(_) => "network_enabled",
         };
@@ -78,7 +96,7 @@ impl Policy {
                     self.check_label(value.or(next))?;
                 }
                 ensure!(
-                    !matches!(flag, "--" | "--label-file") && !self.conflicts(flag),
+                    !self.conflicts(flag),
                     "runtime.extra_run_args option conflicts with {setting}"
                 );
             } else if let Some(short) = arg.strip_prefix('-') {
@@ -112,9 +130,11 @@ impl Policy {
     }
 
     fn check_label(self, value: Option<&str>) -> Result<()> {
-        let value = value.context("runtime.extra_run_args label option needs a key")?;
+        let value = value.unwrap_or_default();
         let key = value.split_once('=').map_or(value, |(key, _)| key).trim();
         let reserved = match self {
+            Self::CoreServices if key.is_empty() => return Ok(()),
+            Self::CoreServices => CONTAINER_CORE_SERVICES_LABEL,
             Self::Resources => CONTAINER_RESOURCE_LABEL,
             Self::Network(_) => CONTAINER_NETWORK_LABEL,
         };

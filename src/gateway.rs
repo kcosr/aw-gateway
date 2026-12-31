@@ -1295,6 +1295,7 @@ struct Runtime {
     // Only local up and status opt into resource metadata. The empty map
     // requests a report without asserting any particular selection.
     local_resource_vars: Option<BTreeMap<String, String>>,
+    core_services: Option<resources::CoreServices>,
     cfg: GatewayConfig,
     context: RuntimeContext,
     target: TargetConfig,
@@ -1664,6 +1665,7 @@ impl Runtime {
             local_resource_vars: None,
             cfg,
             context,
+            core_services: resources::CoreServices::for_target(&target_cfg),
             target: target_cfg,
             identity,
             paths,
@@ -1737,22 +1739,26 @@ impl Runtime {
             if self.requires_control_socket_dir() {
                 self.prepare_control_socket_dir()?;
             }
-            if self.uses_ssh_access() {
-                self.write_sshd_session_env_config()?;
-                self.write_ssh_command_filter_policy()?;
-            }
             if self.ssh_endpoint_configured() {
                 self.ensure_inner_keypair(false).await?;
             }
             if self.agent_enabled() {
                 self.ensure_control_token()?;
+            }
+            let (plan, selection) = self.readiness_after_preparation(admission).await?;
+            // Leave the current guest's configuration intact on admission refusal.
+            if self.uses_ssh_access() {
+                self.write_sshd_session_env_config()?;
+                self.write_ssh_command_filter_policy()?;
+            }
+            if self.agent_enabled() {
                 self.write_container_agent_config()?;
                 if self.target.container_bootstrap.enabled {
                     self.write_container_bootstrap_config()?;
                 }
             }
+            // Mount sources can reference the files just published.
             let mut prepared_inputs = self.prepare_container_inputs().await?;
-            let (plan, selection) = self.readiness_after_preparation(admission).await?;
             prepared_inputs.resources = selection;
             let inspect = self
                 .ensure_container_for_readiness_plan(
@@ -1771,6 +1777,7 @@ impl Runtime {
                 self.validate_recovery_scope(&inspect)?;
             }
             self.verify_network(&inspect)?;
+            self.verify_core_services(&inspect)?;
             if let Some(selection) = &prepared_inputs.resources {
                 selection.verify(&inspect)?;
             }
@@ -1949,11 +1956,7 @@ impl Runtime {
     }
 
     fn ssh_backend(&self) -> LocalSshBackend {
-        self.target
-            .local_ssh
-            .as_ref()
-            .map(|local_ssh| local_ssh.backend)
-            .unwrap_or_default()
+        self.target.ssh_backend()
     }
 
     fn access_name(&self) -> String {
@@ -1994,18 +1997,7 @@ impl Runtime {
     }
 
     fn ssh_endpoint_configured(&self) -> bool {
-        if !self.uses_ssh_access() {
-            return false;
-        }
-        match self.ssh_backend() {
-            LocalSshBackend::Socket => self
-                .target
-                .container_agent
-                .ssh_bridge
-                .as_ref()
-                .is_some_and(|bridge| self.agent_enabled() && bridge.enabled),
-            LocalSshBackend::PublishedPort => true,
-        }
+        self.target.ssh_endpoint_configured()
     }
 
     fn ssh_socket_endpoint(&self) -> Option<PathBuf> {

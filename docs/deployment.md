@@ -165,6 +165,24 @@ flowchart LR
     agent -- "supervises" --> svc
 ```
 
+### Changing core limits
+
+Deploy matching Gateway, bootstrap and agent binaries. Gateway puts the
+[selected services](services.md#core-limits-for-development) in the
+entrypoint arguments and records a digest of their names in a container
+label. Names are visible in process metadata. Protect both guest files.
+They still select the agent program and the command under each name.
+Changing a command under the same name keeps its permission.
+
+Adding, changing or removing a selection requires a fresh container.
+Stop/start retains the old entrypoint and Gateway refuses reuse if the
+selection differs. Restore the previous configuration to copy files out
+first. Check [cleanup settings](lifecycle.md#workspace-cleanup-and-cancellation)
+before stopping. Drain existing sessions and listeners, remove the old
+instance, restart persistent Gateway processes with the new configuration
+and create the replacement. For rollback, retire the opted-in processes
+and remove both settings before deploying older binaries.
+
 ## Assets
 
 Use the SSHD files from the example for your runtime. The [assets directory](../assets/)

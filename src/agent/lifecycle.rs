@@ -270,6 +270,7 @@ mod tests {
         let state = test_state();
         let service = Arc::new(ManagedService::new(
             ServiceConfig {
+                preserve_core_limit: None,
                 name: "blocked-stop".into(),
                 required: true,
                 user: "root".into(),

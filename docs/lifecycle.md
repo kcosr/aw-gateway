@@ -321,11 +321,12 @@ policy must be active before services start.
 ```mermaid
 flowchart TD
     A[Resolve target, user and workspace] --> B[Acquire lifecycle lock]
-    B --> C[Prepare keys, agent files and mounts as configured]
-    C --> D{Container state}
+    B --> C[Prepare state and check the core limit selection on reuse]
+    C --> P[Write SSH and agent files, then prepare mounts]
+    P --> D{Container state}
     D -- Missing --> E[Run pre_start, resolve required identity token and create]
     D -- Stopped --> F[Run pre_start and restart existing container]
-    D -- Running --> G[Check labels, networking, limits and socket manifest]
+    D -- Running --> G[Check labels, core limit selection, networking, resources and socket manifest]
     E --> G
     F --> G
     G --> H[Run post_start_host including on reuse]

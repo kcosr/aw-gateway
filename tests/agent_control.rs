@@ -1,6 +1,9 @@
 #![cfg(unix)]
 
 #[cfg(target_os = "linux")]
+#[path = "agent_control/core_limits.rs"]
+mod core_limits;
+#[cfg(target_os = "linux")]
 #[path = "agent_control/start_order.rs"]
 mod start_order;
 
@@ -654,11 +657,7 @@ restart = "never"
             ),
         }
         let limits = std::fs::read_to_string(format!("/proc/{}/limits", _child.id())).unwrap();
-        let core_limit = limits
-            .lines()
-            .find(|line| line.starts_with("Max core file size"))
-            .expect("agent limits must report core size");
-        assert!(core_limit.split_whitespace().any(|value| value == "0"));
+        assert_eq!(core_limits::read_limits(&limits), [("0", "0")]);
     }
 
     let response = control_request(&control_socket, br#"{"id":"status","method":"status"}"#);
@@ -928,7 +927,7 @@ state_dir = "/tmp/aw-gateway-test"
 [[steps]]
 name = "capture"
 user = "root"
-command = ["/bin/sh", "-c", "/usr/bin/env > '{}'; ulimit -c > '{}'"]
+command = ["/bin/sh", "-c", "/usr/bin/env > '{}'; (ulimit -Sc && ulimit -Hc) > '{}'"]
 "#,
             agent_config.display(),
             step_env.display(),
@@ -966,7 +965,7 @@ command = ["/bin/sh", "-c", "/usr/bin/env > '{}'; ulimit -c > '{}'"]
         assert!(!environment.contains(bearer));
         assert!(environment.contains("PATH="));
         assert!(environment.contains("HOME=/root"));
-        assert_eq!(std::fs::read_to_string(&core_limit).unwrap().trim(), "0");
+        assert_eq!(std::fs::read_to_string(&core_limit).unwrap(), "0\n0\n");
     }
 }
 

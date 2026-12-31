@@ -18,6 +18,7 @@ use crate::paths;
 use crate::template::{self, Vars};
 use access_identity::{IdentityPresentation, SensitiveBearer};
 use anyhow::Context as _;
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
@@ -36,7 +37,7 @@ use state::{AgentState, SocketOwner, StartPhase};
 
 pub const DEFAULT_AGENT_CONFIG: &str = include_str!("../container-agent.sample.toml");
 
-pub fn run(args: AgentArgs) -> anyhow::Result<()> {
+pub fn run(args: AgentArgs, hard_limit: libc::rlim_t) -> anyhow::Result<()> {
     match args.command {
         Some(AgentCommand::Service(args)) => crate::service_enablement::run_service_command(args),
         Some(AgentCommand::Config(AgentConfigCommand::Validate)) => {
@@ -63,7 +64,7 @@ pub fn run(args: AgentArgs) -> anyhow::Result<()> {
             Ok(())
         }
         Some(AgentCommand::Run) | None => {
-            let prepared = prepare_agent(args.config)?;
+            let prepared = prepare_agent(args.config, args.preserve_core_for, hard_limit)?;
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
@@ -74,16 +75,38 @@ pub fn run(args: AgentArgs) -> anyhow::Result<()> {
 
 struct PreparedAgent {
     cfg: ContainerAgentFile,
+    core_limits: BTreeMap<String, libc::rlim_t>,
     relay_presentation: Option<IdentityPresentation>,
     service_identity_token: Option<Arc<SensitiveBearer>>,
 }
 
-fn prepare_agent(config_path: Option<PathBuf>) -> anyhow::Result<PreparedAgent> {
+fn prepare_agent(
+    config_path: Option<PathBuf>,
+    preserve_core_for: Vec<String>,
+    hard_limit: libc::rlim_t,
+) -> anyhow::Result<PreparedAgent> {
     let cfg = ContainerAgentFile::load(&paths::agent_config_path(config_path))?;
+    let mut core_limits = BTreeMap::new();
+    for name in preserve_core_for {
+        let service = cfg
+            .container_agent
+            .services
+            .iter()
+            .find(|service| service.name == name)
+            .with_context(|| format!("--preserve-core-for names unknown service {name:?}"))?;
+        service
+            .validate_core_limit()
+            .context("--preserve-core-for")?;
+        core_limits.insert(name, hard_limit);
+    }
+    if !core_limits.is_empty() && hard_limit == 0 {
+        tracing::warn!("--preserve-core-for requested but inherited hard RLIMIT_CORE is zero");
+    }
     let (relay_presentation, service_identity_token) =
         activate_identity_environment(&cfg.container_agent)?;
     Ok(PreparedAgent {
         cfg,
+        core_limits,
         relay_presentation,
         service_identity_token,
     })
@@ -179,6 +202,7 @@ fn sensitive_bearer_from_environment(value: OsString) -> anyhow::Result<Identity
 async fn run_agent(prepared: PreparedAgent) -> anyhow::Result<()> {
     let PreparedAgent {
         cfg,
+        core_limits,
         relay_presentation,
         service_identity_token,
     } = prepared;
@@ -247,11 +271,13 @@ async fn run_agent(prepared: PreparedAgent) -> anyhow::Result<()> {
                 .needs_identity_token()
                 .then(|| service_identity_token.clone())
                 .flatten();
-            Arc::new(ManagedService::new_with_identity_token(
+            let core_limit = core_limits.get(&service.name).copied().unwrap_or_default();
+            Arc::new(ManagedService::configured(
                 service,
                 state_dir.clone(),
                 cfg.logging.clone(),
                 identity_token,
+                core_limit,
             ))
         })
         .collect();
@@ -1517,6 +1543,7 @@ AW_IDENTITY_TOKEN = { inherit = "AW_IDENTITY_TOKEN" }
 
     fn test_service(name: &str, depends_on: Vec<&str>) -> ServiceConfig {
         ServiceConfig {
+            preserve_core_limit: None,
             name: name.to_string(),
             required: true,
             user: "root".to_string(),

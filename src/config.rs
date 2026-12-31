@@ -45,8 +45,8 @@ pub use resources::{
     ContainerLimits, ContainerResources, ResourceBindings, ResourcePlan, ResourceSelection,
 };
 pub(crate) use resources::{resource_error_dimension, validate_target_var_name};
-pub(crate) use run_args::validate_container_network_args;
 pub use run_args::validate_container_resource_args;
+pub(crate) use run_args::{validate_container_core_args, validate_container_network_args};
 pub use steps::{
     ContainerBootstrapStep, HostStep, LifecyclePhase, LifecycleStep, RawContainerBootstrapStep,
     RawHostStep, RawLifecycleStep, RenderedContainerBootstrapStep,
@@ -73,6 +73,7 @@ pub(crate) use validation::{
 pub const GATEWAY_SCHEMA_VERSION: &str = "1";
 pub const AGENT_SCHEMA_VERSION: &str = "1";
 pub const BOOTSTRAP_SCHEMA_VERSION: &str = "2";
+pub(crate) const CONTAINER_CORE_SERVICES_LABEL: &str = "io.aw-gateway.core-services.v1";
 pub(crate) const CONTAINER_NETWORK_LABEL: &str = "io.aw-gateway.network-enabled";
 pub(crate) const CONTAINER_RESOURCE_LABEL: &str = "io.aw-gateway.resources";
 
@@ -517,6 +518,8 @@ impl GatewayConfig {
             .overlay(target)?
             .overlay_creation_policy(target)?
             .into_effective(name, self.runtime.runtime_type)?;
+        validate_container_core_args(self.runtime.runtime_type, &effective.runtime.extra_run_args)
+            .with_context(|| format!("target {name:?} runtime.extra_run_args"))?;
         if let Some(enabled) = effective.network_enabled {
             validate_container_network_args(
                 self.runtime.runtime_type,

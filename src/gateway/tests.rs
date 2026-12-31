@@ -1,3 +1,4 @@
+mod core_limits;
 mod reconcile_apple;
 mod start_order;
 
@@ -449,6 +450,7 @@ fn test_runtime_from_parts(
     let container_state_dir_in_container =
         workspace_state_dir_in_container.join("containers/ubuntu-dev");
     Runtime {
+        core_services: resources::CoreServices::for_target(&target),
         local_resource_vars: None,
         cfg,
         context: RuntimeContext::empty(),
@@ -543,6 +545,7 @@ fn enable_default_agent_services(cfg: &mut GatewayConfig) {
         services: vec![
             crate::config::ServiceConfig {
                 name: "acl-proxy".into(),
+                preserve_core_limit: None,
                 required: true,
                 user: "root".into(),
                 command: vec![
@@ -563,6 +566,7 @@ fn enable_default_agent_services(cfg: &mut GatewayConfig) {
             },
             crate::config::ServiceConfig {
                 name: "container-sshd".into(),
+                preserve_core_limit: None,
                 required: true,
                 user: "root".into(),
                 command: vec!["start-container-sshd".into()],

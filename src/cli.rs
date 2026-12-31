@@ -312,6 +312,10 @@ pub struct ClientBundleArgs {
     about = "In-container AW Gateway supervisor"
 )]
 pub struct AgentArgs {
+    /// Keep the inherited hard core limit for these services. Must come first.
+    #[arg(long, action = clap::ArgAction::Set, value_delimiter = ',', value_name = "NAME[,NAME...]")]
+    pub preserve_core_for: Vec<String>,
+
     #[arg(long, env = "AW_CONTAINER_AGENT_CONFIG", global = true)]
     pub config: Option<PathBuf>,
 
@@ -338,6 +342,10 @@ pub enum AgentCommand {
     about = "In-container AW Gateway bootstrap entrypoint"
 )]
 pub struct BootstrapArgs {
+    /// Keep the inherited hard core limit for these services. Must come first.
+    #[arg(long, action = clap::ArgAction::Set, value_delimiter = ',', value_name = "NAME[,NAME...]")]
+    pub preserve_core_for: Vec<String>,
+
     #[arg(long, env = "AW_CONTAINER_AGENT_CONFIG", global = true)]
     pub config: Option<PathBuf>,
 
