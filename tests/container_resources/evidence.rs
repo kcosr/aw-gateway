@@ -170,3 +170,60 @@ fn status_prioritizes_invalid_records_over_native_and_policy_drift() {
     f.cli(&["stop", "build"]).success();
     f.cli(&["remove", "build"]).success();
 }
+
+#[test]
+fn inherited_cgroup_blocks_reuse_without_stopping_the_container() {
+    let f = Fixture::new("podman", MENU);
+    f.cli(UP).success();
+    f.edit(|c| c["State"]["CgroupPath"] = json!("/user.slice/runner"));
+    let running = f.container();
+    for args in [UP, RUN] {
+        f.cli(args)
+            .failure()
+            .stderr(contains("dedicated container cgroup"));
+    }
+    let status = f.json(&["status", "build"]);
+    assert_eq!(status["status"], "container-running");
+    assert_eq!(status["resource_error"], "limit_mismatch");
+    selected(&status);
+    assert_eq!(f.container(), running);
+    assert_eq!(f.count("info"), 1);
+    assert_eq!(f.count("guest"), 0);
+    assert_eq!(f.count("stop"), 0);
+    f.cli(&["reconcile", "build"]).success();
+    f.cli(&["stop", "build"]).success();
+    let stopped = f.json(&["status", "build"]);
+    assert_eq!(stopped["status"], "not-running");
+    assert!(stopped.get("resource_error").is_none());
+    f.cli(&["remove", "build"]).success();
+}
+
+#[test]
+fn inherited_cgroup_rolls_back_create_and_restart_before_work() {
+    let f = Fixture::new("podman", "resources.memory_limit_mib = 512");
+    f.change(
+        "[launches.compile]",
+        r#"
+[[targets.build.lifecycle_steps]]
+phase = "post_start_host"
+name = "mark-ready"
+command = ["/usr/bin/touch", "{workspace}/admitted"]
+[launches.compile]"#,
+    );
+    f.fault("inherited-cgroup");
+    for stops in 1..=2 {
+        f.cli(RUN)
+            .failure()
+            .stderr(contains("dedicated container cgroup"));
+        assert!(!f.path("aw-gateway/work/admitted").exists());
+        assert_eq!(f.count("guest"), 0);
+        assert_eq!(f.count("stop"), stops);
+        assert_eq!(f.container()["State"]["Running"], false);
+    }
+    assert_eq!(f.count("run"), 1);
+    assert_eq!(f.count("start"), 1);
+    f.fault("");
+    f.cli(RUN).success();
+    assert!(f.path("aw-gateway/work/admitted").exists());
+    assert_eq!(f.count("guest"), 1);
+}

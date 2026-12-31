@@ -24,7 +24,7 @@ def capabilities(kind, args):
         return {"host": {
             "cgroupVersion": "v1" if FAULT == "unsupported" else "v2",
             "security": {"rootless": True},
-            "cgroupManager": "systemd",
+            "cgroupManager": "cgroupfs",
             "cgroupControllers": controllers,
         }}
     assert args == ["info", "--format", "{{json .}}"]
@@ -32,7 +32,7 @@ def capabilities(kind, args):
             "CpuCfsQuota": cpu, "CpuCfsPeriod": FAULT != "unsupported"}
 
 
-def after_start(args, container):
+def after_start(kind, args, container):
     if args[0] == "run":
         def option(name):
             return args[args.index(name) + 1] if name in args else "0"
@@ -44,6 +44,10 @@ def after_start(args, container):
             "NanoCpus": int(Decimal(option("--cpus")) * 1_000_000_000),
             "Memory": int(option("--memory").removesuffix("m")) * 1_048_576,
         }
+
+    if kind == "podman":
+        container["HostConfig"]["CgroupManager"] = "cgroupfs"
+        container["State"]["CgroupPath"] = "/runner" if FAULT == "inherited-cgroup" else "/" + container["Id"]
 
     labels = container["Config"]["Labels"]
     if FAULT == "ignored-network":

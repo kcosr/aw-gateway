@@ -184,6 +184,11 @@ An outer VM or cgroup can further reduce available capacity.
 | [Podman](https://docs.podman.io/en/latest/markdown/podman-run.1.html) | `--cpu-period 100000`, `--cpu-quota`, `--memory` | `podman info --format json` must show an active cgroup manager. Rootless Podman needs cgroup v2. On v2 the requested controllers must be available. |
 | [Apple Container](https://github.com/apple/container/blob/main/docs/command-reference.md) | `--cpus`, `--memory` | The engine checks host limits for virtual CPUs and guest RAM. |
 
+**Rootless Podman needs delegation.** The account running Podman needs
+permission to create a child cgroup and apply the requested controllers.
+A controller listed by `podman info` can still be unavailable to that
+account. See [checking Podman limits](guides/podman.md#check-resource-limits).
+
 For configured limits, Gateway checks Linux engine capabilities before
 creation or restart. It accepts the `systemd` and `cgroupfs` drivers or
 managers. On all engines it verifies the configured limits on reuse,
@@ -191,6 +196,14 @@ before restart and after startup. An inconclusive check blocks readiness.
 The engine may already have run the entrypoint by the time Gateway inspects
 the new instance. These checks verify configuration and cannot guarantee
 scheduler behavior or guard against later administrator changes.
+
+For a running Podman container with limits, inspect must identify the
+cgroup manager as `systemd` or `cgroupfs`. With `cgroupfs`, Gateway also
+checks that `State.CgroupPath` names the container by its full ID. This
+catches containers left in the caller's cgroup even when inspect reports
+the requested numbers. A failed check blocks new work, including copies,
+and targeted status reports `limit_mismatch`. Stopped containers may omit
+the path. Gateway checks it again after restart.
 
 Without structured limits, Gateway leaves the engine command and
 `runtime.extra_run_args` unchanged and makes no extra capability probes.

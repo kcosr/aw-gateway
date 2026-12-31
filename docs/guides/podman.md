@@ -47,6 +47,29 @@ podman build \
   examples/podman
 ```
 
+## Check resource limits
+
+When using [CPU or memory limits](../resources.md#container-resource-limits)
+with rootless Podman, use a cgroup v2 session with the requested controllers
+delegated to the Podman user. Check a running test container under the
+same account. Set `name` to its Podman container name or ID.
+
+```bash
+podman inspect --format '{{.HostConfig.CgroupManager}} {{.State.CgroupPath}}' "$name"
+podman exec "$name" cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max
+```
+
+The second command assumes a private cgroup v2 namespace and an image
+with `cat`. For a limit of 1.001 CPUs and 512 MiB, expect `100100 100000`
+and `536870912`. A guest can report `0::/` in `/proc/self/cgroup` even
+when both limits are applied.
+
+If a running container shares its caller's cgroup, save its files with
+`podman cp` before removing it. Correct the host's delegation or run
+from a delegated systemd user session, then start a fresh instance.
+[Check the limits](../resources.md#check-limits-and-recover-files) before
+resuming work.
+
 ## Run without SSH
 
 The runtime-exec example uses root in the container. With rootless
