@@ -1,0 +1,258 @@
+#!/usr/bin/bash -p
+# Apply or verify a class-specific egress policy in a Gateway-managed
+# rootless Podman container. Install this helper root-owned and allow the
+# fixed path in sudoers. Use add and check as required post_start_host steps.
+# Requires Bash, Podman, jq, util-linux, and nftables on the host.
+#
+# The class is the one the caller passes: the Gateway template names it in
+# its post_start_host step. The helper decides only which proxy ports that
+# class may reach, and refuses a class it does not know.
+
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin
+umask 077
+
+# Site configuration. Replace these example values before installation.
+readonly PROXY_IP="192.0.2.1"
+readonly RELAY_HTTP_PORT=18080
+readonly RELAY_HTTPS_PORT=18443
+readonly DNS_SERVERS="192.0.2.53, 198.51.100.53"
+
+declare -rA CLASS_PORTS=(
+    [external]="18093, 18094, 18096"
+    [internal]="19093, 19094, 19096"
+)
+
+readonly PODMAN=/usr/bin/podman
+readonly RUNUSER=/usr/sbin/runuser
+readonly ENV=/usr/bin/env
+readonly GETENT=/usr/bin/getent
+readonly JQ=/usr/bin/jq
+readonly NSENTER=/usr/bin/nsenter
+readonly NFT=/usr/sbin/nft
+readonly FLOCK=/usr/bin/flock
+readonly STAT=/usr/bin/stat
+readonly READLINK=/usr/bin/readlink
+
+readonly UNSHARE=/usr/bin/unshare
+readonly MKDIR=/usr/bin/mkdir
+readonly SH=/usr/bin/sh
+readonly TABLE=aw_access_flow
+readonly LOCK_ROOT=/run/aw-access-flow-firewall
+
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+usage() {
+    echo "Usage: $0 {add|check|status} <class> <container-name>" >&2
+    exit 1
+}
+
+[[ $# -eq 3 ]] || usage
+readonly ACTION="$1"
+readonly REQUESTED_CLASS="$2"
+readonly CONTAINER_NAME="$3"
+
+[[ $EUID -eq 0 ]] || die "must run as root through sudo"
+case "$ACTION" in
+    add | check | status) ;;
+    *) die "unknown action: $ACTION (allowed: add, check, status)" ;;
+esac
+[[ -n "${SUDO_USER:-}" ]] || die "SUDO_USER is required"
+[[ "${SUDO_UID:-}" =~ ^[0-9]+$ ]] || die "SUDO_UID must be numeric"
+[[ "$SUDO_UID" -gt 0 ]] || die "root is not an allowed invoking user"
+[[ "$REQUESTED_CLASS" =~ ^[a-z][a-z0-9_-]{0,63}$ ]] || die "invalid class name"
+[[ "$CONTAINER_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] ||
+    die "invalid container name"
+readonly TARGET_CLASS="$REQUESTED_CLASS"
+readonly PROXY_PORTS="${CLASS_PORTS[$TARGET_CLASS]:-}"
+[[ -n "$PROXY_PORTS" ]] || die "unknown class: $TARGET_CLASS"
+
+passwd_entry="$($GETENT passwd "$SUDO_UID")" ||
+    die "invoking UID $SUDO_UID does not resolve to an account"
+IFS=: read -r account _ account_uid _ _ account_home _ <<<"$passwd_entry"
+[[ "$account" == "$SUDO_USER" ]] || die "SUDO_USER does not match SUDO_UID"
+[[ "$account_uid" == "$SUDO_UID" ]] || die "account UID mismatch"
+[[ "$account_home" == /* && -d "$account_home" ]] || die "invalid invoking-user home"
+
+runtime_dir="/run/user/$SUDO_UID"
+[[ -d "$runtime_dir" ]] || die "invoking-user runtime directory is unavailable"
+[[ "$($STAT -Lc %u "$runtime_dir")" == "$SUDO_UID" ]] ||
+    die "invoking-user runtime directory has unexpected ownership"
+
+inspect_json="$($RUNUSER -u "$account" -- \
+    $ENV -i HOME="$account_home" USER="$account" LOGNAME="$account" \
+    PATH=/usr/bin:/bin XDG_RUNTIME_DIR="$runtime_dir" \
+    $PODMAN container inspect "$CONTAINER_NAME" 2>/dev/null)" ||
+    die "container is not present in the invoking user's Podman store"
+[[ "$($JQ -er 'length' <<<"$inspect_json")" == "1" ]] ||
+    die "Podman inspection did not return exactly one container"
+
+actual_name="$($JQ -er '.[0].Name | select(type == "string")' <<<"$inspect_json")" ||
+    die "container inspection omitted its name"
+running="$($JQ -er '.[0].State.Running | select(type == "boolean") | tostring' <<<"$inspect_json")" ||
+    die "container inspection omitted running state"
+[[ "$running" == "true" ]] || die "container is not running"
+PID="$($JQ -er '.[0].State.Pid | select(type == "number" and . > 1) | floor | tostring' \
+    <<<"$inspect_json")" || die "container inspection returned an invalid PID"
+gateway_label="$($JQ -er '.[0].Config.Labels["io.aw-gateway.gateway"] // empty' \
+    <<<"$inspect_json")" || die "container is not marked as Gateway-managed"
+user_label="$($JQ -er '.[0].Config.Labels["io.aw-gateway.user"] // empty' \
+    <<<"$inspect_json")" || die "container is missing its Gateway user label"
+uid_label="$($JQ -er '.[0].Config.Labels["io.aw-gateway.uid"] // empty' \
+    <<<"$inspect_json")" || die "container is missing its Gateway UID label"
+id_label="$($JQ -er '.[0].Config.Labels["io.aw-gateway.container_id"] // empty' \
+    <<<"$inspect_json")" || die "container is missing its Gateway container label"
+
+[[ "$actual_name" == "$CONTAINER_NAME" ]] || die "Podman resolved an unexpected container"
+[[ "$gateway_label" == "true" ]] || die "container is not marked as Gateway-managed"
+[[ "$user_label" == "$account" ]] || die "container belongs to a different user"
+[[ "$uid_label" == "$SUDO_UID" ]] || die "container belongs to a different UID"
+[[ "$id_label" == "$CONTAINER_NAME" ]] || die "container identity label mismatch"
+
+proc_start_time() {
+    local stat_line rest
+    local -a fields
+    [[ -r "/proc/$PID/stat" ]] || return 1
+    IFS= read -r stat_line <"/proc/$PID/stat" || return 1
+    rest="${stat_line##*) }"
+    read -r -a fields <<<"$rest"
+    [[ ${#fields[@]} -ge 20 ]] || return 1
+    printf '%s\n' "${fields[19]}"
+}
+
+uid_map_contains_invoker() {
+    local inside outside length
+    while read -r inside outside length; do
+        if [[ "$inside" == "$SUDO_UID" && "$outside" == "$SUDO_UID" && "$length" == "1" ]]; then
+            return 0
+        fi
+    done <"/proc/$PID/uid_map"
+    return 1
+}
+
+assert_no_net_capabilities() {
+    local key value effective="" bounding=""
+    while read -r key value _; do
+        case "$key" in
+            CapEff:) effective="$value" ;;
+            CapBnd:) bounding="$value" ;;
+        esac
+    done <"/proc/$PID/status"
+    [[ "$effective" =~ ^[[:xdigit:]]{1,16}$ && "$bounding" =~ ^[[:xdigit:]]{1,16}$ ]] ||
+        die "cannot verify container capabilities"
+    # CAP_NET_ADMIN is bit 12 and CAP_NET_RAW is bit 13 in the kernel
+    # capability masks.
+    (( ( (16#$effective | 16#$bounding) & (1 << 12) ) == 0 )) ||
+        die "container holds CAP_NET_ADMIN; this policy cannot confine it"
+    (( ( (16#$effective | 16#$bounding) & (1 << 13) ) == 0 )) ||
+        die "container holds CAP_NET_RAW; this policy cannot confine it"
+}
+
+[[ -d "/proc/$PID" ]] || die "container process disappeared"
+uid_map_contains_invoker || die "container user namespace does not map the invoking UID"
+START_TIME="$(proc_start_time)" || die "cannot read container process identity"
+USER_NS="$($READLINK "/proc/$PID/ns/user")" || die "cannot read container user namespace"
+NET_NS="$($READLINK "/proc/$PID/ns/net")" || die "cannot read container network namespace"
+HOST_USER_NS="$($READLINK /proc/1/ns/user)" || die "cannot read host user namespace"
+HOST_NET_NS="$($READLINK /proc/1/ns/net)" || die "cannot read host network namespace"
+readonly START_TIME USER_NS NET_NS HOST_USER_NS HOST_NET_NS
+[[ "$USER_NS" != "$HOST_USER_NS" ]] || die "refusing the host user namespace"
+[[ "$NET_NS" != "$HOST_NET_NS" ]] || die "refusing the host network namespace"
+
+# Pin both namespaces so nsenter cannot resolve a reused PID.
+exec {user_ns_fd}<"/proc/$PID/ns/user" || die "cannot pin container user namespace"
+exec {net_ns_fd}<"/proc/$PID/ns/net" || die "cannot pin container network namespace"
+readonly USER_NS_HANDLE="/proc/$$/fd/$user_ns_fd"
+readonly NET_NS_HANDLE="/proc/$$/fd/$net_ns_fd"
+[[ "$($READLINK "$USER_NS_HANDLE")" == "$USER_NS" ]] || die "container user namespace changed"
+[[ "$($READLINK "$NET_NS_HANDLE")" == "$NET_NS" ]] || die "container network namespace changed"
+
+assert_target_stable() {
+    [[ -d "/proc/$PID" ]] || die "container process disappeared"
+    [[ "$(proc_start_time)" == "$START_TIME" ]] || die "container process identity changed"
+    [[ "$($READLINK "/proc/$PID/ns/user")" == "$USER_NS" ]] ||
+        die "container user namespace changed"
+    [[ "$($READLINK "/proc/$PID/ns/net")" == "$NET_NS" ]] ||
+        die "container network namespace changed"
+    uid_map_contains_invoker || die "container user namespace mapping changed"
+    assert_no_net_capabilities
+}
+
+nft_in_container() {
+    assert_target_stable
+    "$NSENTER" --net="$NET_NS_HANDLE" --user="$USER_NS_HANDLE" "$NFT" "$@"
+}
+
+assert_target_stable
+
+render_table() {
+    printf '%s\n' \
+        "table inet $TABLE {" \
+        "    chain redirect_output {" \
+        "        type nat hook output priority -100; policy accept;" \
+        "        ip daddr 127.0.0.0/8 return" \
+        "        ip daddr $PROXY_IP tcp dport { $PROXY_PORTS } return" \
+        "        meta nfproto ipv4 tcp dport 80 redirect to :$RELAY_HTTP_PORT" \
+        "        meta nfproto ipv4 tcp dport 443 redirect to :$RELAY_HTTPS_PORT" \
+        "    }" \
+        "    chain restrict_output {" \
+        "        type filter hook output priority 0; policy drop;" \
+        "        oifname \"lo\" accept" \
+        "        ip daddr 127.0.0.0/8 accept" \
+        "        ip6 daddr ::1 accept" \
+        "        ip daddr $PROXY_IP tcp dport { $PROXY_PORTS } accept" \
+        "        ct direction reply ct state established,related accept" \
+        "        ip daddr { $DNS_SERVERS } udp dport 53 accept" \
+        "        ip daddr { $DNS_SERVERS } tcp dport 53 accept" \
+        "    }" \
+        "}"
+}
+
+# Use the same nft formatter for both listings. The expected rules exist
+# only in a fresh, private network namespace.
+expected_listing() {
+    render_table | "$UNSHARE" --net -- "$SH" -c \
+        '"$1" -f - && exec "$1" -sn list table inet "$2"' nft-expected "$NFT" "$TABLE"
+}
+
+rules_match() {
+    local live expected
+    live="$(nft_in_container -sn list table inet "$TABLE" 2>/dev/null)" || return 1
+    expected="$(expected_listing)" || die "cannot load the required policy in a private namespace"
+    [[ "$live" == "$expected" ]]
+}
+
+add_rules() {
+    local batch
+    if rules_match; then
+        echo "Access Flow rules already present (container $CONTAINER_NAME, class $TARGET_CLASS)"
+        return
+    fi
+    # Add, delete and define the table in one transaction. This also works
+    # when the table is absent and on nft versions without destroy.
+    batch="$(printf '%s\n' "table inet $TABLE" "delete table inet $TABLE"; render_table)"
+    nft_in_container -c -f - <<<"$batch"
+    nft_in_container -f - <<<"$batch"
+    rules_match || die "installed firewall differs from the required class policy"
+    echo "Access Flow rules applied (container $CONTAINER_NAME, class $TARGET_CLASS)"
+}
+
+# /run is root-owned and cleared at reboot. Validate the directory whether
+# this invocation created it or another invocation got there first.
+[[ -e "$LOCK_ROOT" ]] || "$MKDIR" -m 700 -- "$LOCK_ROOT" 2>/dev/null || true
+[[ -d "$LOCK_ROOT" && ! -L "$LOCK_ROOT" && "$($STAT -c %u:%a "$LOCK_ROOT")" == "0:700" ]] ||
+    die "private firewall lock directory is unavailable"
+lock_id="${NET_NS#net:[}"
+lock_id="${lock_id%]}"
+[[ "$lock_id" =~ ^[0-9]+$ ]] || die "invalid network namespace identity"
+exec {lock_fd}>"$LOCK_ROOT/$lock_id"
+"$FLOCK" --exclusive --timeout 15 "$lock_fd" || die "firewall lock timeout"
+
+case "$ACTION" in
+    add) add_rules ;;
+    check) rules_match || die "required Access Flow firewall is missing or differs" ;;
+    status) nft_in_container -sn list table inet "$TABLE" ;;
+esac

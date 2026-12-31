@@ -1,0 +1,12 @@
+AW Gateway third-party notices
+==============================
+
+The distribution includes aw-gateway, aw-container-agent,
+aw-container-bootstrap and aw-ssh-command-filter. All four are covered
+by the MIT license in LICENSE. The helper scripts and configuration
+examples do not include an SSH server or container runtime.
+
+DEPENDENCY_LICENSES.txt includes the selected Access Runtime library
+license and notices, and the license texts and notices for dependencies
+from Cargo.lock across the workspace. Its coverage includes development
+and platform-specific packages that may be absent from a given binary.

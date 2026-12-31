@@ -1,0 +1,226 @@
+name: Access Runtime Pin
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '43 6 * * 1'
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  REVIEW_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+  REVIEW_PR: ${{ github.event.pull_request.number }}
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  RUST_TEST_THREADS: '3'
+
+jobs:
+  schema:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Check declarations and documentation
+        env:
+          REVIEW_ACTION: ${{ github.event.action }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git show -s --format='tested-source %H %T'
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            echo "schema-event $REVIEW_ACTION $REVIEW_PR $REVIEW_BASE"
+          fi
+          python3 -I -B scripts/release-tools/verify.py --product aw-gateway --schema-only
+          python3 -I -B scripts/release-tools/changelog.py --product aw-gateway
+          python3 -I -B scripts/test-access-runtime-pin.py
+          python3 -I -B scripts/test-smoke-builds.py
+          python3 -I -B scripts/check-docs.py
+
+  pin:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.pin.outputs.commit }}
+      tree: ${{ steps.pin.outputs.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Read the exact Runtime pin from the selected Git commit
+        id: pin
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 -I -B - <<'PYTHON'
+          import os, re, subprocess, tomllib
+          raw = subprocess.check_output(["git", "show", "HEAD:DEPENDENCIES.toml"])
+          doc = tomllib.loads(raw.decode())
+          if (set(doc) != {"schema_version", "dependencies"}
+                  or type(doc["schema_version"]) is not int or doc["schema_version"] != 1
+                  or set(doc["dependencies"]) != {"access-runtime"}):
+              raise SystemExit("expected exactly one Runtime dependency")
+          pin = doc["dependencies"]["access-runtime"]
+          if (not isinstance(pin, dict) or set(pin) != {"commit", "tree"}
+                  or not all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{40}", v)
+                             for v in pin.values())):
+              raise SystemExit("expected complete Runtime commit and tree IDs")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for name in ("commit", "tree"):
+                  print(f"{name}={pin[name]}", file=out)
+          PYTHON
+
+  linux:
+    permissions:
+      contents: read
+      pull-requests: read
+    needs: [schema, pin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: aw-gateway
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: aw-gateway
+          fetch-depth: 0
+          show-progress: false
+          persist-credentials: false
+      - name: Fetch and verify the pinned public Runtime
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+          RUNTIME_COMMIT: ${{ needs.pin.outputs.commit }}
+          RUNTIME_TREE: ${{ needs.pin.outputs.tree }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git show -s --format='tested-source %H %T'
+          cd ..
+          test ! -e access-runtime
+          test ! -L access-runtime
+          git init --quiet access-runtime
+          cd access-runtime
+          git -c credential.helper= fetch --quiet --no-tags https://github.com/kcosr/access-runtime.git refs/heads/main:refs/remotes/origin/main
+          git rev-list --first-parent refs/remotes/origin/main | grep -Fx "$RUNTIME_COMMIT" >/dev/null
+          git checkout --quiet --detach "$RUNTIME_COMMIT"
+          test "$(git rev-parse HEAD)" = "$RUNTIME_COMMIT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$RUNTIME_TREE"
+          test -z "$(git status --porcelain --ignored)"
+          git show -s --format='verified-library access-runtime %H %T'
+      - name: Identify the merged pull request
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1)" = "$REVIEW_BASE"
+          head=$(git rev-parse HEAD^2)
+          number=$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' "repos/$GITHUB_REPOSITORY/commits/$SOURCE_SHA/pulls" |
+            jq -er --arg base "$REVIEW_BASE" --arg head "$head" '
+              [.[] | select(.base.sha == $base and .head.sha == $head and .merged_at != null and .base.ref == "main")] |
+              if length == 1 then .[0].number else error("expected one merged PR") end')
+          echo "REVIEW_PR=$number" >> "$GITHUB_ENV"
+      - name: Verify the reviewed head and locked graph
+        env:
+          REVIEW_ACTION: ${{ github.event.action || github.event_name }}
+          RELEASE_REVIEW: ${{ vars.RELEASE_REVIEW }}
+        run: |
+          rustup toolchain install --profile minimal
+          if [[ "$GITHUB_EVENT_NAME" == push && "$REVIEW_BASE" == "0000000000000000000000000000000000000000" ]]; then
+            test "$(git rev-parse --is-shallow-repository)" = false
+            test "$(git rev-list --count HEAD)" = 1
+            python3 -I -B scripts/release-tools/changelog.py --product aw-gateway
+          else
+            python3 -I -B scripts/release-tools/check_review.py --product aw-gateway
+          fi
+          echo "review-event $REVIEW_ACTION $REVIEW_PR $REVIEW_BASE"
+          python3 -I -B scripts/release-tools/verify.py --product aw-gateway
+          python3 -I -B scripts/release-tools/notices.py --product aw-gateway
+      - name: Install the advisory scanner
+        run: cargo install cargo-audit --version 0.22.2 --locked
+      - name: Audit locked dependencies
+        run: scripts/check-advisories.sh
+      - name: Build and verify all four executables
+        if: github.event_name != 'schedule'
+        run: scripts/check-access-runtime-pin.sh
+      - name: Check formatting, strict lint and locked tests
+        if: github.event_name != 'schedule'
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-features
+          target/release/aw-gateway --config aw-gateway.sample.toml config validate
+          target/release/aw-container-agent --config container-agent.sample.toml config validate
+
+  compile:
+    needs: [schema, pin]
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: aw-gateway
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: aw-gateway
+          fetch-depth: 0
+          show-progress: false
+          persist-credentials: false
+      - name: Fetch and verify the pinned public Runtime
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+          RUNTIME_COMMIT: ${{ needs.pin.outputs.commit }}
+          RUNTIME_TREE: ${{ needs.pin.outputs.tree }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git show -s --format='tested-source %H %T'
+          cd ..
+          test ! -e access-runtime
+          test ! -L access-runtime
+          git init --quiet access-runtime
+          cd access-runtime
+          git -c credential.helper= fetch --quiet --no-tags https://github.com/kcosr/access-runtime.git refs/heads/main:refs/remotes/origin/main
+          git rev-list --first-parent refs/remotes/origin/main | grep -Fx "$RUNTIME_COMMIT" >/dev/null
+          git checkout --quiet --detach "$RUNTIME_COMMIT"
+          test "$(git rev-parse HEAD)" = "$RUNTIME_COMMIT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$RUNTIME_TREE"
+          test -z "$(git status --porcelain --ignored)"
+          git show -s --format='verified-library access-runtime %H %T'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install Linux cross compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Check the target with the selected sources
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [[ "$RUNNER_OS" = macOS ]]; then test "$(uname -m)" = arm64; fi
+          rustup toolchain install --profile minimal
+          rustup target add "$TARGET"
+          python3 -I -B scripts/release-tools/verify.py --product aw-gateway
+          cargo check --locked --workspace --bins --target "$TARGET"

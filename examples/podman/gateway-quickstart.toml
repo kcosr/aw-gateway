@@ -1,0 +1,24 @@
+# Run a local command with rootless Podman. Only the image pull needs networking.
+schema_version = "1"
+default_target = "demo"
+
+[runtime]
+type = "podman"
+
+[targets.demo]
+image = "docker.io/library/ubuntu:26.04"
+name = "aw-gateway-demo"
+mode = "fixed"
+container_home = "/work"
+network_enabled = false
+stop_when_idle = false
+remove_on_stop = false
+
+[targets.demo.workspace]
+path = ".cache/aw-gateway/demo"
+
+[targets.demo.access]
+method = "runtime_exec"
+
+[targets.demo.container_agent]
+enabled = false

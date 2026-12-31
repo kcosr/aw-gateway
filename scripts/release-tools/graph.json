@@ -1,0 +1,175 @@
+{
+  "aw-gateway": {
+    "repository": "kcosr/aw-gateway",
+    "siblings": [
+      "access-runtime"
+    ],
+    "members": {
+      "aw-gateway": "."
+    },
+    "direct": [
+      {
+        "from": "aw-gateway",
+        "kind": "dependencies",
+        "crates": [
+          "access-async-contracts",
+          "access-execution-context",
+          "access-flow-relay",
+          "access-flow-tls",
+          "access-flow-unix",
+          "access-identity",
+          "access-tls-trust"
+        ]
+      },
+      {
+        "from": "aw-gateway",
+        "kind": "dev-dependencies",
+        "crates": [
+          "access-flow-relay/test-support"
+        ]
+      },
+      {
+        "from": "aw-gateway",
+        "kind": "dev-dependencies",
+        "target": "cfg(target_os = \"linux\")",
+        "crates": [
+          "access-flow",
+          "access-flow-conformance"
+        ]
+      }
+    ],
+    "transitive": [
+      "access-tls-trust-windows"
+    ],
+    "resolved_features": {
+      "access-flow-relay": [
+        "default",
+        "test-support"
+      ],
+      "access-tls-trust": [
+        "conformance-fixtures"
+      ]
+    },
+    "workspace": false,
+    "related_repositories": [],
+    "cargo_config": null,
+    "reserved_prefixes": [],
+    "notices": {
+      "license": "MIT",
+      "license_sha256": "53a2cde6a8399095d225feca14f9bd2898668869f7a8afc6b135565ddb750c50",
+      "markers": [
+        "Access Runtime",
+        "DEPENDENCY_LICENSES.txt",
+        "aw-container-bootstrap"
+      ],
+      "direct_dependencies": false,
+      "web": false,
+      "attributions": [],
+      "fork_licenses": {}
+    }
+  },
+  "access-runtime": {
+    "repository": "kcosr/access-runtime",
+    "siblings": [],
+    "members": {
+      "access-async-contracts": "crates/access-async-contracts",
+      "access-execution-context": "crates/access-execution-context",
+      "access-flow": "crates/access-flow",
+      "access-flow-conformance": "crates/access-flow-conformance",
+      "access-flow-relay": "crates/access-flow-relay",
+      "access-flow-tls": "crates/access-flow-tls",
+      "access-flow-unix": "crates/access-flow-unix",
+      "access-identity": "crates/access-identity",
+      "access-processor-conformance": "crates/access-processor-conformance",
+      "access-processor-protocol": "crates/access-processor-protocol",
+      "access-processor-sdk": "crates/access-processor-sdk",
+      "access-rpc-framing": "crates/access-rpc-framing",
+      "access-rpc-session": "crates/access-rpc-session",
+      "access-tls-trust": "crates/access-tls-trust",
+      "access-tls-trust-windows": "crates/access-tls-trust/platform-windows",
+      "credential-core": "crates/credential-core",
+      "http-access-conformance": "crates/http-access-conformance",
+      "http-access-mitm": "crates/http-access-mitm",
+      "http-access-policy-acl": "crates/http-access-policy-acl",
+      "http-access-redaction": "crates/http-access-redaction",
+      "http-access-runtime": "crates/http-access-runtime",
+      "http-access-types": "crates/http-access-types",
+      "http-access-url": "crates/http-access-url",
+      "pipeline-ownership-check": "tools/pipeline-ownership-check"
+    },
+    "forks": [
+      "h2",
+      "hyper"
+    ],
+    "resolved_features": {
+      "access-flow-relay": [
+        "default"
+      ],
+      "access-identity": [
+        "conformance-fixtures"
+      ],
+      "access-tls-trust": [
+        "conformance-fixtures"
+      ],
+      "hyper": [
+        "client",
+        "default",
+        "http1",
+        "http2",
+        "server"
+      ]
+    },
+    "all_features": {
+      "access-flow-relay": [
+        "default",
+        "test-support"
+      ],
+      "http-access-runtime": [
+        "dev-harness"
+      ]
+    },
+    "workspace": true,
+    "related_repositories": [],
+    "cargo_config": null,
+    "reserved_prefixes": [
+      "access-",
+      "http-access-"
+    ],
+    "fork_owner": "access-runtime",
+    "harness": {
+      "members": {
+        "access-runtime-consumer-surface": "surface",
+        "access-runtime-consumer-managed": "managed",
+        "access-runtime-consumer-standalone": "standalone"
+      },
+      "exclude": [
+        "pipeline-ownership-check"
+      ]
+    },
+    "production_features": {
+      "access-flow-relay": "default"
+    },
+    "platform_edges": {
+      "access-tls-trust-windows": {
+        "from": "access-tls-trust",
+        "target": "cfg(windows)"
+      }
+    },
+    "notices": {
+      "license": "MIT",
+      "license_sha256": "53a2cde6a8399095d225feca14f9bd2898668869f7a8afc6b135565ddb750c50",
+      "markers": [
+        "third_party/hyper",
+        "third_party/h2",
+        "Zstandard"
+      ],
+      "direct_dependencies": true,
+      "web": false,
+      "attributions": [],
+      "fork_licenses": {
+        "hyper": "2d01890414494742ba4a509fcec8efa40f6d8be22cbd72be7cff08d6fda4ec89",
+        "h2": "b21623012e6c453d944b0342c515b631cfcbf30704c2621b291526b69c10724d"
+      }
+    }
+  }
+}

@@ -1,0 +1,47 @@
+[
+  {
+    "file": "difflib.txt",
+    "sha256": "6725d1437fc6c77301f2ff0e7d52914cf4f9509213e1078dc77d9356dbe6eac5",
+    "source": "https://github.com/DimaKudosh/difflib/blob/06afc1879b97b5487079e8124d09eec9e35e84c7/LICENSE",
+    "packages": {
+      "cargo:difflib@0.4.0": "6184e33543162437515c2e2b48714794e37845ec9851711914eec9d308f6ebe8"
+    }
+  },
+  {
+    "file": "valuable.txt",
+    "sha256": "ed60d479b8fd1f64e9cbc3de449a16a53ac1b3d1b6aeb9bf9d190a8e93061b44",
+    "source": "https://github.com/tokio-rs/valuable/blob/9efc29b6e58cef28f6566a47aa7e142a55fead77/LICENSE",
+    "packages": {
+      "cargo:valuable@0.1.1": "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+    }
+  },
+  {
+    "file": "bytecode-alliance.txt",
+    "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+    "source": "https://github.com/bytecodealliance/wasi-rs/blob/06ce201370fcde0d1b0d47cac8ecb1b0b312c9f9/LICENSE-MIT",
+    "packages": {
+      "cargo:wasip3@0.4.0+wasi-0.3.0-rc-2026-01-06": "5428f8bf88ea5ddc08faddef2ac4a67e390b88186c703ce6dbd955e1c145aca5"
+    }
+  },
+  {
+    "file": "bytecode-alliance.txt",
+    "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+    "source": "https://github.com/bytecodealliance/wasm-tools/blob/d4e317f22c3bace76cb3205003bcc34b4929037d/LICENSE-MIT",
+    "packages": {
+      "cargo:wasm-encoder@0.244.0": "990065f2fe63003fe337b932cfb5e3b80e0b4d0f5ff650e6985b1048f62c8319",
+      "cargo:wasm-metadata@0.244.0": "bb0e353e6a2fbdc176932bbaab493762eb1255a7900fe0fea1a2f96c296cc909",
+      "cargo:wasmparser@0.244.0": "47b807c72e1bac69382b3a6fb3dbe8ea4c0ed87ff5629b8685ae6b9a611028fe",
+      "cargo:wit-component@0.244.0": "9d66ea20e9553b30172b5e831994e35fbde2d165325bec84fc43dbf6f4eb9cb2",
+      "cargo:wit-parser@0.244.0": "ecc8ac4bc1dc3381b7f59c34f00b67e18f910c2c0f50015669dde7def656a736"
+    }
+  },
+  {
+    "file": "winapi.txt",
+    "sha256": "5b19674a1db628a475850a131956ed49521b744e3dda8f5a94141f9aba681219",
+    "source": "https://github.com/retep998/winapi-rs/blob/9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa/LICENSE-MIT",
+    "packages": {
+      "cargo:winapi-i686-pc-windows-gnu@0.4.0": "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6",
+      "cargo:winapi-x86_64-pc-windows-gnu@0.4.0": "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
+    }
+  }
+]

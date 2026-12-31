@@ -1,0 +1,16 @@
+/target/
+/.idea/
+/.vscode/
+*.swp
+*~
+/.build-service/
+.spec/
+.specs/
+.scratch/
+smoke/.venv/
+.pytest_cache/
+smoke/aw_gateway_smoke.egg-info/
+smoke/generated/
+smoke/inventory.toml
+smoke/RESULTS.md
+__pycache__/

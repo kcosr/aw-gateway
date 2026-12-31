@@ -1,0 +1,71 @@
+[package]
+name = "aw-gateway"
+version = "0.11.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "aw-gateway"
+path = "src/bin/aw-gateway.rs"
+
+[[bin]]
+name = "aw-container-agent"
+path = "src/bin/aw-container-agent.rs"
+
+[[bin]]
+name = "aw-container-bootstrap"
+path = "src/bin/aw-container-bootstrap.rs"
+
+[[bin]]
+name = "aw-ssh-command-filter"
+path = "src/bin/aw-ssh-command-filter.rs"
+
+[dependencies]
+access-async-contracts = { path = "../access-runtime/crates/access-async-contracts", version = "=0.4.2" }
+access-execution-context = { path = "../access-runtime/crates/access-execution-context", version = "=0.4.2" }
+access-flow-relay = { path = "../access-runtime/crates/access-flow-relay", version = "=0.4.2" }
+access-flow-tls = { path = "../access-runtime/crates/access-flow-tls", version = "=0.4.2" }
+access-flow-unix = { path = "../access-runtime/crates/access-flow-unix", version = "=0.4.2" }
+access-identity = { path = "../access-runtime/crates/access-identity", version = "=0.4.2" }
+access-tls-trust = { path = "../access-runtime/crates/access-tls-trust", version = "=0.4.2" }
+anyhow = "1.0.103"
+axum = { version = "0.8.7", features = ["ws"] }
+clap = { version = "4.5.53", features = ["derive", "env"] }
+form_urlencoded = "1.2.2"
+flate2 = "1.1.10"
+futures-util = "0.3.32"
+glob = "0.3.2"
+getrandom = "0.3.4"
+globset = "0.4.22"
+ignore = "0.4.35"
+libc = "0.2.177"
+portable-pty = "0.9"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.145", features = ["raw_value"] }
+sha2 = "0.10.9"
+shell-words = "1.1.0"
+time = { version = "0.3.47", features = ["formatting"] }
+tempfile = "3.23.0"
+tokio = { version = "1.54.1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7.18"
+toml = "0.9.8"
+tracing = "0.1.41"
+tracing-appender = "0.2.4"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter", "json"] }
+zeroize = "1.8.2"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
+# Original-destination fixtures are available only to this repository's tests.
+access-flow-relay = { path = "../access-runtime/crates/access-flow-relay", version = "=0.4.2", features = ["test-support"] }
+assert_cmd = "2.1.1"
+pem-rfc7468 = { version = "1.0.0", features = ["alloc"] }
+predicates = "3.1.3"
+tokio-tungstenite = "0.29.0"
+tower = { version = "0.5.2", features = ["util"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+access-flow = { path = "../access-runtime/crates/access-flow", version = "=0.4.2" }
+access-flow-conformance = { path = "../access-runtime/crates/access-flow-conformance", version = "=0.4.2" }

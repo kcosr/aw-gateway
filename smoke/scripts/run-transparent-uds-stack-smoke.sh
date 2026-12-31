@@ -1,0 +1,1332 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+FIREWALL="$ROOT/assets/aw-transparent-uds-firewall"
+BASE_IMAGE=${AW_UDS_STACK_SMOKE_IMAGE:-ubuntu:24.04}
+
+ACL_PROXY_BIN=
+AGENT_BIN=
+RELAY_BIN=
+RELAY_CONSUMER=
+ACL_REPO=
+ACCESS_RUNTIME_REPO=
+AW_REPO=
+EXPECTED_ACL_SHA=
+EXPECTED_ACCESS_RUNTIME_SHA=
+EXPECTED_AW_SHA=
+TMP_DIR=
+NETWORK=
+ORIGIN_CONTAINER=
+PARENT_CONTAINER=
+WORKLOAD_CONTAINER=
+WORKLOAD_IMAGE=
+ACL_PID=
+ACTIVE_CLIENT_PID=
+IDENTITY_WRITER_PID=
+SUCCESS=0
+
+fail() {
+    printf 'transparent UDS stack smoke failed: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: run-transparent-uds-stack-smoke.sh \
+  --relay-consumer <standalone-relay|integrated-agent> \
+  --acl-proxy-bin <absolute-path> \
+  --agent-bin <absolute-path> \
+  --relay-bin <absolute-path> \
+  --acl-repo <absolute-path> \
+  --access-runtime-repo <absolute-path> \
+  --aw-repo <absolute-path> \
+  --expected-acl-sha <full-sha> \
+  --expected-access-runtime-sha <full-sha> \
+  --expected-aw-sha <full-sha>
+EOF
+    exit 2
+}
+
+require_command() {
+    command -v "$1" >/dev/null 2>&1 || fail "required command is unavailable: $1"
+}
+
+require_absolute_file() {
+    local label=$1 path=$2
+    [[ $path == /* ]] || fail "$label must be an absolute path"
+    [[ -f $path && ! -L $path && -x $path ]] || fail "$label is not an executable regular file: $path"
+}
+
+sanitize_diagnostics() {
+    if [[ -n ${BEARER_HISTORY:-} && -f $BEARER_HISTORY ]]; then
+        python3 -c '
+import pathlib
+import sys
+
+secrets = [
+    line for line in pathlib.Path(sys.argv[1]).read_bytes().splitlines() if line
+]
+data = sys.stdin.buffer.read()
+for secret in secrets:
+    data = data.replace(secret, b"[REDACTED]")
+sys.stdout.buffer.write(data)
+' "$BEARER_HISTORY"
+    else
+        cat
+    fi
+}
+
+cleanup() {
+    local status=$?
+    trap - EXIT
+    set +e
+    if (( status == 0 && SUCCESS != 1 )); then
+        printf '%s\n' 'transparent UDS stack smoke exited without its success marker' >&2
+        status=1
+    fi
+    if (( status != 0 )); then
+        if [[ -n $TMP_DIR ]]; then
+            for log in "$TMP_DIR"/acl-proxy.*.stderr; do
+                [[ -s $log ]] || continue
+                printf '%s\n' "--- $log ---" >&2
+                tail -n 80 "$log" | sanitize_diagnostics >&2
+            done
+        fi
+        for container in "$WORKLOAD_CONTAINER" "$PARENT_CONTAINER" "$ORIGIN_CONTAINER"; do
+            [[ -n $container ]] || continue
+            docker logs --tail 80 "$container" 2>&1 \
+                | sanitize_diagnostics >&2 || true
+        done
+    fi
+    if (( status != 0 )) && [[ ${AW_UDS_STACK_SMOKE_KEEP_FAILED:-0} == 1 ]]; then
+        printf 'preserving failed smoke resources: temp=%s network=%s workload=%s parent=%s origin=%s\n' \
+            "$TMP_DIR" "$NETWORK" "$WORKLOAD_CONTAINER" "$PARENT_CONTAINER" "$ORIGIN_CONTAINER" >&2
+        exit "$status"
+    fi
+    if [[ -n $ACL_PID ]] && kill -0 "$ACL_PID" 2>/dev/null; then
+        kill -TERM "$ACL_PID" 2>/dev/null || true
+        for _ in {1..100}; do
+            kill -0 "$ACL_PID" 2>/dev/null || break
+            sleep 0.05
+        done
+        kill -KILL "$ACL_PID" 2>/dev/null || true
+        wait "$ACL_PID" 2>/dev/null || true
+    fi
+    if [[ -n $ACTIVE_CLIENT_PID ]] && kill -0 "$ACTIVE_CLIENT_PID" 2>/dev/null; then
+        kill -TERM "$ACTIVE_CLIENT_PID" 2>/dev/null || true
+        wait "$ACTIVE_CLIENT_PID" 2>/dev/null || true
+    fi
+    if [[ -n $IDENTITY_WRITER_PID ]] && kill -0 "$IDENTITY_WRITER_PID" 2>/dev/null; then
+        kill -TERM "$IDENTITY_WRITER_PID" 2>/dev/null || true
+        wait "$IDENTITY_WRITER_PID" 2>/dev/null || true
+    fi
+    for container in "$WORKLOAD_CONTAINER" "$PARENT_CONTAINER" "$ORIGIN_CONTAINER"; do
+        [[ -n $container ]] || continue
+        docker rm -f "$container" >/dev/null 2>&1 || true
+    done
+    [[ -z $NETWORK ]] || docker network rm "$NETWORK" >/dev/null 2>&1 || true
+    [[ -z $WORKLOAD_IMAGE ]] || docker image rm -f "$WORKLOAD_IMAGE" >/dev/null 2>&1 || true
+    [[ -z $TMP_DIR ]] || rm -rf -- "$TMP_DIR"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+while (($#)); do
+    case "$1" in
+        --acl-proxy-bin)
+            (($# >= 2)) || usage
+            ACL_PROXY_BIN=$2
+            shift 2
+            ;;
+        --relay-consumer)
+            (($# >= 2)) || usage
+            RELAY_CONSUMER=$2
+            shift 2
+            ;;
+        --agent-bin)
+            (($# >= 2)) || usage
+            AGENT_BIN=$2
+            shift 2
+            ;;
+        --relay-bin)
+            (($# >= 2)) || usage
+            RELAY_BIN=$2
+            shift 2
+            ;;
+        --acl-repo)
+            (($# >= 2)) || usage
+            ACL_REPO=$2
+            shift 2
+            ;;
+        --access-runtime-repo)
+            (($# >= 2)) || usage
+            ACCESS_RUNTIME_REPO=$2
+            shift 2
+            ;;
+        --aw-repo)
+            (($# >= 2)) || usage
+            AW_REPO=$2
+            shift 2
+            ;;
+        --expected-acl-sha)
+            (($# >= 2)) || usage
+            EXPECTED_ACL_SHA=$2
+            shift 2
+            ;;
+        --expected-access-runtime-sha)
+            (($# >= 2)) || usage
+            EXPECTED_ACCESS_RUNTIME_SHA=$2
+            shift 2
+            ;;
+        --expected-aw-sha)
+            (($# >= 2)) || usage
+            EXPECTED_AW_SHA=$2
+            shift 2
+            ;;
+        *) usage ;;
+    esac
+done
+
+[[ $RELAY_CONSUMER == standalone-relay || $RELAY_CONSUMER == integrated-agent ]] \
+    || usage
+[[ -n $ACL_PROXY_BIN && -n $AGENT_BIN && -n $RELAY_BIN && -n $ACL_REPO \
+    && -n $ACCESS_RUNTIME_REPO && -n $AW_REPO && -n $EXPECTED_ACL_SHA \
+    && -n $EXPECTED_ACCESS_RUNTIME_SHA && -n $EXPECTED_AW_SHA ]] || usage
+
+for command in awk curl docker git openssl python3 sha256sum stat timeout; do
+    require_command "$command"
+done
+
+canonical_private_temp_base() {
+    local candidate=$1
+    [[ $candidate == /* ]] || fail "smoke temporary base must be absolute"
+    python3 - "$candidate" <<'PY'
+import os
+import pathlib
+import stat
+import sys
+
+candidate = pathlib.Path(sys.argv[1])
+try:
+    base = candidate.resolve(strict=True)
+except OSError as error:
+    raise SystemExit(f"smoke temporary base is unavailable: {error}")
+if not base.is_dir():
+    raise SystemExit("smoke temporary base is not a directory")
+
+def require_trusted_directory(current: pathlib.Path) -> None:
+    metadata = current.lstat()
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise SystemExit(f"smoke temporary base has a non-directory ancestor: {current}")
+    if metadata.st_uid not in (0, os.geteuid()):
+        raise SystemExit(f"smoke temporary base has an untrusted owner: {current}")
+    if stat.S_IMODE(metadata.st_mode) & 0o022:
+        raise SystemExit(f"smoke temporary base is group/other writable: {current}")
+
+current = pathlib.Path("/")
+require_trusted_directory(current)
+for component in base.parts[1:]:
+    current /= component
+    require_trusted_directory(current)
+print(base)
+PY
+}
+
+AGENT_PROTOCOLS_SHA=$(
+    python3 -I -B "$ROOT/smoke/scripts/verify-stack-sources.py" \
+        --gateway "$AW_REPO" "$EXPECTED_AW_SHA" \
+        --proxy "$ACL_REPO" "$EXPECTED_ACL_SHA" \
+        --runtime "$ACCESS_RUNTIME_REPO" "$EXPECTED_ACCESS_RUNTIME_SHA"
+) || fail "source verification failed"
+[[ $AGENT_PROTOCOLS_SHA =~ ^[0-9a-f]{40}$ ]] || fail "missing verified Agent Protocols commit"
+
+require_absolute_file acl-proxy "$ACL_PROXY_BIN"
+require_absolute_file agent "$AGENT_BIN"
+require_absolute_file relay "$RELAY_BIN"
+[[ -x $FIREWALL && ! -L $FIREWALL ]] || fail "firewall asset is missing or not executable"
+
+docker info >/dev/null 2>&1 || fail "Docker daemon is unavailable"
+docker image inspect "$BASE_IMAGE" >/dev/null 2>&1 \
+    || fail "required local image is unavailable (refusing an implicit pull): $BASE_IMAGE"
+docker image inspect python:3.12-slim >/dev/null 2>&1 \
+    || fail "required local image is unavailable (refusing an implicit pull): python:3.12-slim"
+
+umask 077
+TEMP_BASE_INPUT=${AW_UDS_STACK_SMOKE_TEMP_BASE:-${HOME:-}}
+[[ -n $TEMP_BASE_INPUT ]] || fail "HOME or AW_UDS_STACK_SMOKE_TEMP_BASE is required"
+SMOKE_TEMP_BASE=$(canonical_private_temp_base "$TEMP_BASE_INPUT")
+TMP_DIR=$(mktemp -d "$SMOKE_TEMP_BASE/.aw-transparent-uds-stack.XXXXXX")
+mkdir -m 0700 "$TMP_DIR/home" "$TMP_DIR/socket-runtime" "$TMP_DIR/config" \
+    "$TMP_DIR/logs" "$TMP_DIR/parent-logs"
+touch "$TMP_DIR/parent-logs/events.jsonl"
+chmod 0666 "$TMP_DIR/parent-logs/events.jsonl"
+IDENTITY_TOKEN=$(openssl rand -hex 24)
+[[ $IDENTITY_TOKEN =~ ^[0-9a-f]{48}$ ]] || fail "could not create the workload bearer"
+IDENTITY_TOKEN_FILE="$TMP_DIR/config/identity-token"
+IDENTITY_FIFO="$TMP_DIR/identity-token.fifo"
+BEARER_HISTORY="$TMP_DIR/.bearer-history"
+printf '%s' "$IDENTITY_TOKEN" >"$IDENTITY_TOKEN_FILE"
+chmod 0600 "$IDENTITY_TOKEN_FILE"
+printf '%s\n' "$IDENTITY_TOKEN" >"$BEARER_HISTORY"
+chmod 0600 "$BEARER_HISTORY"
+mkfifo -m 0600 "$IDENTITY_FIFO"
+ACTIVE_BEARER=$IDENTITY_TOKEN
+
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+    -out "$TMP_DIR/config/mitm-ca-key.pem" >/dev/null 2>&1
+openssl req -x509 -new -key "$TMP_DIR/config/mitm-ca-key.pem" -days 1 \
+    -subj '/CN=transparent UDS smoke MITM CA' \
+    -addext 'basicConstraints=critical,CA:TRUE' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -addext 'subjectKeyIdentifier=hash' \
+    -addext 'authorityKeyIdentifier=keyid:always' \
+    -out "$TMP_DIR/config/mitm-ca-cert.pem" >/dev/null 2>&1
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -subj '/CN=transparent UDS smoke origin CA' \
+    -addext 'basicConstraints=critical,CA:TRUE' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -keyout "$TMP_DIR/config/origin-ca-key.pem" \
+    -out "$TMP_DIR/config/origin-ca-cert.pem" >/dev/null 2>&1
+openssl req -newkey rsa:2048 -nodes \
+    -subj '/CN=origin.test' \
+    -addext 'subjectAltName=DNS:origin.test' \
+    -keyout "$TMP_DIR/config/origin-key.pem" \
+    -out "$TMP_DIR/config/origin.csr" >/dev/null 2>&1
+openssl x509 -req -days 1 -sha256 \
+    -in "$TMP_DIR/config/origin.csr" \
+    -CA "$TMP_DIR/config/origin-ca-cert.pem" \
+    -CAkey "$TMP_DIR/config/origin-ca-key.pem" -CAcreateserial \
+    -out "$TMP_DIR/config/origin-cert.pem" \
+    -extfile <(printf '%s\n' 'subjectAltName=DNS:origin.test') >/dev/null 2>&1
+chmod 0600 "$TMP_DIR/config/"*-key.pem
+chmod 0644 "$TMP_DIR/config/"*-cert.pem
+
+SUFFIX=$(openssl rand -hex 6)
+[[ $SUFFIX =~ ^[0-9a-f]{12}$ ]] || fail "could not create a resource suffix"
+NETWORK="aw-uds-$SUFFIX"
+ORIGIN_CONTAINER="aw-uds-origin-$SUFFIX"
+PARENT_CONTAINER="aw-uds-parent-$SUFFIX"
+WORKLOAD_CONTAINER="aw-uds-workload-$SUFFIX"
+WORKLOAD_IMAGE="aw-uds-workload-image-$SUFFIX"
+
+BASE_IMAGE_ID=$(docker image inspect "$BASE_IMAGE" --format '{{.Id}}')
+mkdir -m 0700 "$TMP_DIR/workload-image-context"
+cat >"$TMP_DIR/workload-image-context/Dockerfile" <<EOF
+FROM $BASE_IMAGE
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends \
+        ca-certificates curl iproute2 iptables util-linux \
+    && rm -rf /var/lib/apt/lists/*
+EOF
+docker build --pull=false --quiet --tag "$WORKLOAD_IMAGE" \
+    "$TMP_DIR/workload-image-context" >/dev/null \
+    || fail "could not prebuild the protected workload image"
+WORKLOAD_IMAGE_ID=$(docker image inspect "$WORKLOAD_IMAGE" --format '{{.Id}}')
+
+docker network create "$NETWORK" >/dev/null
+NETWORK_GATEWAY=$(docker network inspect "$NETWORK" \
+    --format '{{(index .IPAM.Config 0).Gateway}}')
+[[ $NETWORK_GATEWAY =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || fail "Docker network did not report an IPv4 gateway"
+
+cat >"$TMP_DIR/origin.py" <<'PY'
+import http.server
+import ssl
+import sys
+import threading
+import time
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        identity = self.headers.get("x-aw-identity-token", "absent")
+        if self.path in ("/stream", "/active-stream", "/identity-rotation-stream"):
+            chunk = b"0123456789abcdef" * 1024
+            chunk_count = 64 if self.path == "/stream" else 512
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(chunk) * chunk_count))
+            self.end_headers()
+            for _ in range(chunk_count):
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                time.sleep(0.02)
+            return
+        body = f"origin:{self.path}:identity={identity}".encode("ascii")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, _format, *_args):
+        pass
+
+
+http_server = http.server.ThreadingHTTPServer(("0.0.0.0", 80), Handler)
+escape_server = http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
+https_server = http.server.ThreadingHTTPServer(("0.0.0.0", 443), Handler)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(sys.argv[1], sys.argv[2])
+https_server.socket = context.wrap_socket(https_server.socket, server_side=True)
+threading.Thread(target=http_server.serve_forever, daemon=True).start()
+threading.Thread(target=escape_server.serve_forever, daemon=True).start()
+https_server.serve_forever()
+PY
+
+cat >"$TMP_DIR/parent.py" <<'PY'
+import http.client
+import http.server
+import json
+import select
+import socket
+import threading
+import urllib.parse
+
+
+events_path = "/logs/events.jsonl"
+events_lock = threading.Lock()
+hop_headers = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
+}
+
+
+def record(**event):
+    with events_lock, open(events_path, "a", encoding="utf-8") as output:
+        output.write(json.dumps(event, sort_keys=True) + "\n")
+        output.flush()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_CONNECT(self):
+        host, separator, port = self.path.rpartition(":")
+        if not separator or not host or not port.isdigit():
+            self.send_error(400)
+            return
+        record(event="connect", target=self.path)
+        upstream = socket.create_connection((host, int(port)), timeout=10)
+        self.send_response(200, "Connection Established")
+        self.end_headers()
+        self.connection.setblocking(False)
+        upstream.setblocking(False)
+        try:
+            streams = [self.connection, upstream]
+            while streams:
+                readable, _, _ = select.select(streams, [], [], 30)
+                if not readable:
+                    break
+                for source in readable:
+                    data = source.recv(65536)
+                    if not data:
+                        streams = []
+                        break
+                    target = upstream if source is self.connection else self.connection
+                    target.sendall(data)
+        finally:
+            upstream.close()
+            self.close_connection = True
+
+    def do_GET(self):
+        target = urllib.parse.urlsplit(self.path)
+        if target.scheme != "http" or not target.hostname:
+            self.send_error(400)
+            return
+        port = target.port or 80
+        path = urllib.parse.urlunsplit(("", "", target.path or "/", target.query, ""))
+        headers = {
+            name: value for name, value in self.headers.items()
+            if name.lower() not in hop_headers
+        }
+        headers["Host"] = target.netloc
+        headers["Connection"] = "close"
+        record(
+            event="request",
+            target=self.path,
+            identity=self.headers.get("x-aw-identity-token", "absent"),
+        )
+        upstream = http.client.HTTPConnection(target.hostname, port, timeout=10)
+        try:
+            upstream.request("GET", path, headers=headers)
+            response = upstream.getresponse()
+            self.send_response(response.status)
+            for name, value in response.getheaders():
+                if name.lower() not in hop_headers:
+                    self.send_header(name, value)
+            self.end_headers()
+            while True:
+                chunk = response.read(16384)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        finally:
+            upstream.close()
+
+    def log_message(self, _format, *_args):
+        pass
+
+
+http.server.ThreadingHTTPServer(("0.0.0.0", 8888), Handler).serve_forever()
+PY
+
+docker run -d --name "$ORIGIN_CONTAINER" --network "$NETWORK" \
+    --network-alias origin.test \
+    --mount "type=bind,src=$TMP_DIR/origin.py,dst=/origin.py,readonly" \
+    --mount "type=bind,src=$TMP_DIR/config/origin-cert.pem,dst=/tls/origin-cert.pem,readonly" \
+    --mount "type=bind,src=$TMP_DIR/config/origin-key.pem,dst=/tls/origin-key.pem,readonly" \
+    python:3.12-slim python3 /origin.py /tls/origin-cert.pem /tls/origin-key.pem >/dev/null
+docker run -d --name "$PARENT_CONTAINER" --network "$NETWORK" \
+    --mount "type=bind,src=$TMP_DIR/parent.py,dst=/parent.py,readonly" \
+    --mount "type=bind,src=$TMP_DIR/parent-logs,dst=/logs" \
+    python:3.12-slim python3 /parent.py >/dev/null
+
+ORIGIN_IP=$(docker inspect "$ORIGIN_CONTAINER" \
+    --format "{{with index .NetworkSettings.Networks \"$NETWORK\"}}{{.IPAddress}}{{end}}")
+PARENT_IP=$(docker inspect "$PARENT_CONTAINER" \
+    --format "{{with index .NetworkSettings.Networks \"$NETWORK\"}}{{.IPAddress}}{{end}}")
+for value in "$ORIGIN_IP" "$PARENT_IP"; do
+    [[ $value =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || fail "Docker service did not report an IPv4 address"
+done
+
+wait_container_port() {
+    local container=$1 host=$2 port=$3
+    for _ in {1..100}; do
+        if docker exec "$container" python3 -c \
+            "import socket; s=socket.create_connection(('$host',$port),.2); s.close()" \
+            >/dev/null 2>&1; then
+            return
+        fi
+        sleep 0.05
+    done
+    fail "$container did not open $host:$port"
+}
+wait_container_port "$ORIGIN_CONTAINER" 127.0.0.1 80
+wait_container_port "$ORIGIN_CONTAINER" 127.0.0.1 443
+wait_container_port "$ORIGIN_CONTAINER" 127.0.0.1 8080
+wait_container_port "$PARENT_CONTAINER" 127.0.0.1 8888
+
+CONTROL_PORT=$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)
+HTTP_SOCKET="$TMP_DIR/socket-runtime/transparent-http.sock"
+HTTPS_SOCKET="$TMP_DIR/socket-runtime/transparent-https.sock"
+ACL_CONFIG="$TMP_DIR/config/acl-proxy.toml"
+cat >"$ACL_CONFIG" <<EOF
+schema_version = 4
+
+[service]
+request_timeout = "30s"
+shutdown_drain_timeout = "2s"
+
+[control]
+bind = "127.0.0.1:$CONTROL_PORT"
+base_path = "/_acl-proxy"
+request_body_timeout = "2s"
+
+[listeners.transparent_http]
+http_versions = ["http1"]
+max_connections = 64
+
+[listeners.transparent_http.identity]
+mode = "required"
+
+[listeners.transparent_http.endpoint]
+kind = "access_flow"
+admission_timeout = "2s"
+allowed_destination_ports = [80]
+
+[listeners.transparent_http.endpoint.transport]
+kind = "unix"
+path = "$HTTP_SOCKET"
+mode = "0600"
+
+[listeners.transparent_https]
+http_versions = ["http1"]
+max_connections = 64
+
+[listeners.transparent_https.identity]
+mode = "required"
+
+[listeners.transparent_https.endpoint]
+kind = "access_flow"
+admission_timeout = "2s"
+allowed_destination_ports = [443]
+
+[listeners.transparent_https.endpoint.transport]
+kind = "unix"
+path = "$HTTPS_SOCKET"
+mode = "0600"
+
+[mitm]
+mode = "files"
+ca_certificate = "$TMP_DIR/config/mitm-ca-cert.pem"
+ca_private_key = "$TMP_DIR/config/mitm-ca-key.pem"
+directory = "$TMP_DIR/config/generated-certs"
+
+[identity]
+max_pending_authentications = 32
+max_pending_authentications_per_connection = 4
+
+[identity.resolver]
+kind = "static"
+authority = "uds-stack-smoke"
+
+[[identity.resolver.principals]]
+id = "protected-workload"
+kind = "service_account"
+
+[[identity.resolver.groups]]
+id = "network-clients"
+members = ["protected-workload"]
+
+[[identity.resolver.tokens]]
+id = "protected-workload-primary"
+principal = "protected-workload"
+source = "file"
+path = "$IDENTITY_TOKEN_FILE"
+
+[egress]
+route = "parent_proxy"
+
+[egress.parent_proxy]
+kind = "generic"
+url = "http://$PARENT_IP:8888"
+
+[egress.origin_tls]
+trust = "custom"
+ca_certificate = "$TMP_DIR/config/origin-ca-cert.pem"
+http_versions = ["http1"]
+
+[policy]
+default = "deny"
+
+[[policy.rules]]
+id = "deny-fixture"
+decision = "deny"
+urls = ["http://origin.test/denied"]
+
+[[policy.rules]]
+id = "allow-fixture"
+decision = "allow"
+urls = ["http://origin.test/**", "https://origin.test/**"]
+identity_states = ["authenticated"]
+identity_subjects = [
+  { kind = "group", authority = "uds-stack-smoke", id = "network-clients" },
+]
+
+[observation.logging]
+level = "info"
+directory = "$TMP_DIR/logs"
+max_bytes = 1048576
+max_files = 2
+console = false
+
+[safety.loop_detection]
+inject = true
+header = "x-acl-proxy-request-id"
+EOF
+
+env -i HOME="$TMP_DIR/home" PATH=/usr/bin:/bin \
+    "$ACL_PROXY_BIN" config validate --config "$ACL_CONFIG" \
+    >"$TMP_DIR/acl-proxy.validate" 2>&1 \
+    || fail "ephemeral ACL Proxy configuration did not validate"
+start_acl_proxy() {
+    local generation=$1
+    env -i HOME="$TMP_DIR/home" PATH=/usr/bin:/bin \
+        "$ACL_PROXY_BIN" run --config "$ACL_CONFIG" \
+        >"$TMP_DIR/acl-proxy.$generation.stdout" \
+        2>"$TMP_DIR/acl-proxy.$generation.stderr" &
+    ACL_PID=$!
+    : >"$TMP_DIR/acl-proxy.stderr"
+    for _ in {1..200}; do
+        kill -0 "$ACL_PID" 2>/dev/null || fail "ACL Proxy exited before readiness"
+        if [[ -S $HTTP_SOCKET && -S $HTTPS_SOCKET ]] \
+            && curl --fail --silent --noproxy '*' \
+                "http://127.0.0.1:$CONTROL_PORT/_acl-proxy/ready" \
+                | grep -qx '{"status":"ready"}'; then
+            return
+        fi
+        sleep 0.05
+    done
+    fail "ACL Proxy did not publish both traffic sockets"
+}
+
+stop_acl_proxy() {
+    kill -TERM "$ACL_PID"
+    for _ in {1..100}; do
+        kill -0 "$ACL_PID" 2>/dev/null || break
+        sleep 0.05
+    done
+    kill -0 "$ACL_PID" 2>/dev/null \
+        && fail "ACL Proxy did not stop within the shutdown bound"
+    wait "$ACL_PID" || fail "ACL Proxy exited unsuccessfully"
+    ACL_PID=
+}
+
+start_acl_proxy first
+
+cat >"$TMP_DIR/container-agent.toml" <<'EOF'
+schema_version = "1"
+
+[container_agent]
+enabled = true
+control_socket = false
+
+[container_agent.access_flow_relay]
+setup_timeout = "2s"
+drain_timeout = "10s"
+max_connections = 1024
+copy_buffer_bytes_per_direction = 16384
+start_after_services = ["transparent-firewall"]
+
+[container_agent.access_flow_relay.presentation]
+kind = "bearer_environment"
+variable = "AW_IDENTITY_TOKEN"
+
+[[container_agent.access_flow_relay.routes]]
+name = "http"
+listen = "127.0.0.1:3128"
+allowed_destination_ports = [80]
+
+[container_agent.access_flow_relay.routes.transport]
+kind = "unix"
+path = "/run/acl-proxy/transparent-http.sock"
+
+[[container_agent.access_flow_relay.routes]]
+name = "https"
+listen = "127.0.0.1:3129"
+allowed_destination_ports = [443]
+
+[container_agent.access_flow_relay.routes.transport]
+kind = "unix"
+path = "/run/acl-proxy/transparent-https.sock"
+
+[[container_agent.services]]
+name = "transparent-firewall"
+required = true
+user = "root"
+command = [
+  "/opt/aw-gateway/bin/aw-transparent-uds-firewall",
+  "watch",
+  "--dns-server", "SMOKE_DNS_REPLACED",
+  "--http-port", "3128",
+  "--https-port", "3129",
+]
+restart = "always"
+depends_on = []
+
+[container_agent.services.health_check]
+type = "process"
+EOF
+sed -i "s/SMOKE_DNS_REPLACED/$NETWORK_GATEWAY/" "$TMP_DIR/container-agent.toml"
+chmod 0600 "$TMP_DIR/container-agent.toml"
+
+cat >"$TMP_DIR/access-flow-relay.json" <<'EOF'
+{
+  "routes": [
+    {
+      "name": "http",
+      "listen": "127.0.0.1:3128",
+      "allowedDestinationPorts": [80],
+      "transport": {
+        "kind": "unix",
+        "path": "/run/acl-proxy/transparent-http.sock"
+      }
+    },
+    {
+      "name": "https",
+      "listen": "127.0.0.1:3129",
+      "allowedDestinationPorts": [443],
+      "transport": {
+        "kind": "unix",
+        "path": "/run/acl-proxy/transparent-https.sock"
+      }
+    }
+  ],
+  "presentation": {
+    "kind": "bearer_environment",
+    "variable": "AW_IDENTITY_TOKEN"
+  },
+  "setupTimeout": "2s",
+  "drainTimeout": "10s",
+  "maxConnections": 1024,
+  "copyBufferBytesPerDirection": 16384
+}
+EOF
+chmod 0600 "$TMP_DIR/access-flow-relay.json"
+
+if [[ $RELAY_CONSUMER == integrated-agent ]]; then
+    WORKLOAD_ARTIFACT=$AGENT_BIN
+    WORKLOAD_CONFIG="$TMP_DIR/container-agent.toml"
+    WORKLOAD_ARTIFACT_DEST=/opt/aw-gateway/bin/aw-container-agent
+    WORKLOAD_CONFIG_DEST=/etc/aw-gateway/container-agent.toml
+    cat >"$TMP_DIR/workload.sh" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+cleanup() {
+    local status=$?
+    set +e
+    if (( status != 0 )); then
+        [[ ! -s /tmp/relay.stdout ]] || cat /tmp/relay.stdout >&2
+        [[ ! -s /tmp/relay.stderr ]] || cat /tmp/relay.stderr >&2
+    fi
+    [[ -z ${RELAY_PID:-} ]] || kill "$RELAY_PID" 2>/dev/null || true
+    wait 2>/dev/null || true
+    exit "$status"
+}
+trap cleanup EXIT INT TERM
+IFS= read -r AW_IDENTITY_TOKEN </run/aw-gateway/identity-token.fifo
+export AW_IDENTITY_TOKEN
+/opt/aw-gateway/bin/aw-container-agent \
+    --config /etc/aw-gateway/container-agent.toml run \
+    >/tmp/relay.stdout 2>/tmp/relay.stderr &
+RELAY_PID=$!
+unset AW_IDENTITY_TOKEN
+printf '%s\n' "$RELAY_PID" >/tmp/relay.pid
+for _ in {1..100}; do
+    if timeout 0.2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128' \
+        && timeout 0.2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/3129'; then
+        touch /tmp/stack.ready
+        break
+    fi
+    kill -0 "$RELAY_PID"
+    sleep 0.05
+done
+[[ -f /tmp/stack.ready ]]
+wait "$RELAY_PID"
+SH
+else
+    WORKLOAD_ARTIFACT=$RELAY_BIN
+    WORKLOAD_CONFIG="$TMP_DIR/access-flow-relay.json"
+    WORKLOAD_ARTIFACT_DEST=/opt/acl-proxy/bin/acl-proxy-access-flow-relay
+    WORKLOAD_CONFIG_DEST=/etc/acl-proxy/access-flow-relay.json
+    cat >"$TMP_DIR/workload.sh" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+cleanup() {
+    local status=$?
+    set +e
+    if (( status != 0 )); then
+        [[ ! -s /tmp/relay.stdout ]] || cat /tmp/relay.stdout >&2
+        [[ ! -s /tmp/relay.stderr ]] || cat /tmp/relay.stderr >&2
+    fi
+    [[ -z ${RELAY_PID:-} ]] || kill "$RELAY_PID" 2>/dev/null || true
+    [[ -z ${FIREWALL_PID:-} ]] || kill "$FIREWALL_PID" 2>/dev/null || true
+    wait 2>/dev/null || true
+    exit "$status"
+}
+trap cleanup EXIT INT TERM
+IFS= read -r AW_IDENTITY_TOKEN </run/aw-gateway/identity-token.fifo
+export AW_IDENTITY_TOKEN
+env -u AW_IDENTITY_TOKEN /opt/aw-gateway/bin/aw-transparent-uds-firewall \
+    watch --dns-server SMOKE_DNS_REPLACED --http-port 3128 --https-port 3129 \
+    >/tmp/firewall.stdout 2>/tmp/firewall.stderr &
+FIREWALL_PID=$!
+/opt/acl-proxy/bin/acl-proxy-access-flow-relay \
+    --config /etc/acl-proxy/access-flow-relay.json \
+    >/tmp/relay.stdout 2>/tmp/relay.stderr &
+RELAY_PID=$!
+unset AW_IDENTITY_TOKEN
+printf '%s\n' "$RELAY_PID" >/tmp/relay.pid
+for _ in {1..100}; do
+    if timeout 0.2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128' \
+        && timeout 0.2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/3129'; then
+        touch /tmp/stack.ready
+        break
+    fi
+    kill -0 "$RELAY_PID"
+    kill -0 "$FIREWALL_PID"
+    sleep 0.05
+done
+[[ -f /tmp/stack.ready ]]
+wait "$RELAY_PID"
+SH
+    sed -i "s/SMOKE_DNS_REPLACED/$NETWORK_GATEWAY/" "$TMP_DIR/workload.sh"
+fi
+chmod 0700 "$TMP_DIR/workload.sh"
+
+start_workload() {
+    local -a consumer_mounts=(
+        --mount "type=bind,src=$WORKLOAD_ARTIFACT,dst=$WORKLOAD_ARTIFACT_DEST,readonly"
+        --mount "type=bind,src=$WORKLOAD_CONFIG,dst=$WORKLOAD_CONFIG_DEST,readonly"
+    )
+    docker run -d --name "$WORKLOAD_CONTAINER" --privileged --network "$NETWORK" \
+        --ulimit nofile=4096:4096 \
+        --mount "type=bind,src=$HTTP_SOCKET,dst=/run/acl-proxy/transparent-http.sock" \
+        --mount "type=bind,src=$HTTPS_SOCKET,dst=/run/acl-proxy/transparent-https.sock" \
+        --mount "type=bind,src=$TMP_DIR/config/mitm-ca-cert.pem,dst=/etc/acl-proxy/mitm-ca-cert.pem,readonly" \
+        --mount "type=bind,src=$IDENTITY_FIFO,dst=/run/aw-gateway/identity-token.fifo" \
+        --mount "type=bind,src=$FIREWALL,dst=/opt/aw-gateway/bin/aw-transparent-uds-firewall,readonly" \
+        --mount "type=bind,src=$TMP_DIR/workload.sh,dst=/usr/local/bin/workload-smoke,readonly" \
+        "${consumer_mounts[@]}" \
+        "$WORKLOAD_IMAGE" bash /usr/local/bin/workload-smoke >/dev/null
+    (printf '%s\n' "$ACTIVE_BEARER" >"$IDENTITY_FIFO") &
+    IDENTITY_WRITER_PID=$!
+    for _ in {1..100}; do
+        kill -0 "$IDENTITY_WRITER_PID" 2>/dev/null || break
+        sleep 0.05
+    done
+    if kill -0 "$IDENTITY_WRITER_PID" 2>/dev/null; then
+        kill -TERM "$IDENTITY_WRITER_PID" 2>/dev/null || true
+        wait "$IDENTITY_WRITER_PID" 2>/dev/null || true
+        IDENTITY_WRITER_PID=
+        fail "workload did not consume its one-time bearer"
+    fi
+    wait "$IDENTITY_WRITER_PID" || fail "one-time bearer delivery failed"
+    IDENTITY_WRITER_PID=
+
+    for _ in {1..400}; do
+        if ! docker inspect "$WORKLOAD_CONTAINER" --format '{{.State.Running}}' 2>/dev/null \
+            | grep -qx true; then
+            workload_state=$(docker inspect "$WORKLOAD_CONTAINER" \
+                --format 'exit={{.State.ExitCode}} error={{.State.Error}}')
+            fail "workload container exited before readiness: $workload_state"
+        fi
+        docker exec "$WORKLOAD_CONTAINER" test -f /tmp/stack.ready 2>/dev/null && return
+        sleep 0.1
+    done
+    fail "workload relay did not become ready"
+}
+
+assert_workload_relay_alive() {
+    docker inspect "$WORKLOAD_CONTAINER" --format '{{.State.Running}}' \
+        | grep -qx true \
+        || fail "workload container is not running"
+    docker exec "$WORKLOAD_CONTAINER" sh -eu -c '
+        relay_pid=$(cat /tmp/relay.pid)
+        kill -0 "$relay_pid"
+    ' || fail "workload relay consumer is not running"
+}
+
+assert_workload_launcher_bearer_removed() {
+    docker exec "$WORKLOAD_CONTAINER" sh -eu -c '
+        test "${AW_IDENTITY_TOKEN+x}" != x
+        relay_pid=$(cat /tmp/relay.pid)
+        kill -0 "$relay_pid"
+    ' || fail "could not prove launcher bearer removal with a live relay"
+}
+
+capture_workload_observations() {
+    local label=$1
+    [[ $label =~ ^[a-z0-9-]+$ ]] || fail "invalid observation label"
+    local destination="$TMP_DIR/observable/$label"
+    mkdir -m 0700 -p "$destination"
+    docker inspect "$WORKLOAD_CONTAINER" >"$destination/docker-inspect.json" \
+        || fail "could not capture workload metadata"
+    docker logs "$WORKLOAD_CONTAINER" >"$destination/docker.stdout" \
+        2>"$destination/docker.stderr" \
+        || fail "could not capture workload container logs"
+    local -a required_outputs=(relay.stdout relay.stderr)
+    if [[ $RELAY_CONSUMER == standalone-relay ]]; then
+        required_outputs+=(firewall.stdout firewall.stderr)
+    fi
+    local source
+    for source in "${required_outputs[@]}"; do
+        docker cp "$WORKLOAD_CONTAINER:/tmp/$source" "$destination/$source" \
+            >/dev/null 2>&1 \
+            || fail "could not capture required workload output: $source"
+    done
+}
+
+scan_observable_secrets() {
+    python3 - "$TMP_DIR" "$IDENTITY_TOKEN_FILE" "$BEARER_HISTORY" \
+        3<"$BEARER_HISTORY" <<'PY'
+import os
+import pathlib
+import stat
+import sys
+
+root = pathlib.Path(sys.argv[1])
+excluded = {pathlib.Path(value) for value in sys.argv[2:]}
+secrets = [line for line in os.fdopen(3, "rb").read().splitlines() if line]
+if not secrets:
+    raise SystemExit("observable secret scan has no bearer inputs")
+for path in root.rglob("*"):
+    if path in excluded:
+        continue
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        continue
+    if not stat.S_ISREG(metadata.st_mode):
+        continue
+    data = path.read_bytes()
+    if any(secret in data for secret in secrets):
+        raise SystemExit("generated bearer appeared in observable smoke evidence")
+PY
+}
+
+start_workload
+assert_workload_relay_alive
+assert_workload_launcher_bearer_removed
+
+python3 - "$WORKLOAD_CONTAINER" "$HTTP_SOCKET" "$HTTPS_SOCKET" \
+    "$TMP_DIR/config/mitm-ca-cert.pem" "$WORKLOAD_ARTIFACT" "$FIREWALL" \
+    "$WORKLOAD_CONFIG" "$TMP_DIR/workload.sh" "$IDENTITY_FIFO" <<'PY'
+import json
+import pathlib
+import subprocess
+import sys
+
+container, http_socket, https_socket, public_ca, consumer, firewall, config, script, fifo = sys.argv[1:]
+inspect = json.loads(subprocess.check_output(["docker", "inspect", container]))[0]
+sources = {mount["Source"] for mount in inspect["Mounts"]}
+expected = {http_socket, https_socket, public_ca, consumer, firewall, config, script, fifo}
+if sources != expected:
+    raise SystemExit(f"unexpected workload mount inventory: {sources!r}")
+if any("acl-proxy.toml" in source or "key" in pathlib.Path(source).name.lower() for source in sources):
+    raise SystemExit("workload received ACL Proxy configuration or private-key material")
+if any(item.startswith("AW_IDENTITY_TOKEN=") for item in inspect["Config"]["Env"]):
+    raise SystemExit("Docker launch metadata retained AW_IDENTITY_TOKEN")
+PY
+docker exec "$WORKLOAD_CONTAINER" sh -eu -c "
+    test ! -e /opt/aw-gateway/bin/acl-proxy
+    test ! -e /etc/acl-proxy/acl-proxy.toml
+    test ! -e /etc/acl-proxy/identity-token
+    test ! -e /run/acl-proxy/authorization-provider.sock
+    test -S /run/acl-proxy/transparent-http.sock
+    test -S /run/acl-proxy/transparent-https.sock
+    test -r /etc/acl-proxy/mitm-ca-cert.pem
+    test -p /run/aw-gateway/identity-token.fifo
+    case '$RELAY_CONSUMER' in
+        integrated-agent)
+            test -x /opt/aw-gateway/bin/aw-container-agent
+            test ! -e /opt/acl-proxy/bin/acl-proxy-access-flow-relay
+            ;;
+        standalone-relay)
+            test -x /opt/acl-proxy/bin/acl-proxy-access-flow-relay
+            test ! -e /opt/aw-gateway/bin/aw-container-agent
+            ;;
+    esac
+"
+
+request_http() {
+    docker exec --user 65534:65534 "$WORKLOAD_CONTAINER" curl \
+        --fail --silent --show-error --connect-timeout 2 --max-time 10 \
+        --noproxy '*' --resolve "origin.test:80:$ORIGIN_IP" "$1"
+}
+
+request_https() {
+    docker exec --user 65534:65534 "$WORKLOAD_CONTAINER" curl \
+        --fail --silent --show-error --connect-timeout 2 --max-time 10 \
+        --cacert /etc/acl-proxy/mitm-ca-cert.pem --noproxy '*' \
+        --resolve "origin.test:443:$ORIGIN_IP" "$1"
+}
+
+body=$(request_http http://origin.test/allow)
+[[ $body == 'origin:/allow:identity=absent' ]] \
+    || fail "redirected HTTP response or protected identity stripping was incorrect"
+https_body=$(request_https https://origin.test/secure)
+[[ $https_body == 'origin:/secure:identity=absent' ]] \
+    || fail "redirected HTTPS response or protected identity stripping was incorrect"
+
+keepalive_connects=$(docker exec --user 65534:65534 "$WORKLOAD_CONTAINER" curl \
+    --fail --silent --show-error --connect-timeout 2 --max-time 10 \
+    --write-out '%{num_connects}\n' --noproxy '*' \
+    --resolve "origin.test:80:$ORIGIN_IP" \
+    --output /dev/null http://origin.test/keepalive-one \
+    --output /dev/null http://origin.test/keepalive-two)
+keepalive_new_connections=$(awk '{total += $1} END {print total + 0}' \
+    <<<"$keepalive_connects")
+[[ $keepalive_new_connections == 1 ]] \
+    || fail "two HTTP/1 requests opened $keepalive_new_connections downstream connections"
+
+python3 - "$TMP_DIR/parent-logs/events.jsonl" <<'PY'
+import json
+import pathlib
+import sys
+records = [json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
+matches = [record for record in records if record.get("target") == "http://origin.test/allow"]
+if len(matches) != 1 or matches[0].get("identity") != "absent":
+    raise SystemExit("parent proxy observed the protected identity carrier")
+connects = [record for record in records if record.get("event") == "connect"]
+if [record.get("target") for record in connects] != ["origin.test:443"]:
+    raise SystemExit(f"parent proxy did not observe one HTTPS CONNECT: {connects!r}")
+PY
+
+deny_status=$(docker exec --user 65534:65534 "$WORKLOAD_CONTAINER" curl \
+    --silent --show-error --connect-timeout 2 --max-time 10 --noproxy '*' \
+    --resolve "origin.test:80:$ORIGIN_IP" --output /tmp/denied.body \
+    --write-out '%{http_code}' http://origin.test/denied)
+[[ $deny_status == 403 ]] || fail "denied request returned HTTP $deny_status"
+! grep -q '/denied' "$TMP_DIR/parent-logs/events.jsonl" \
+    || fail "denied request reached the parent proxy"
+
+expected_stream_sha=$(python3 - <<'PY'
+import hashlib
+print(hashlib.sha256(b"0123456789abcdef" * 65536).hexdigest())
+PY
+)
+STREAM_SIZE=$((16 * 1024 * 64))
+docker exec "$WORKLOAD_CONTAINER" rm -f /tmp/stream.body
+docker exec --user 65534:65534 "$WORKLOAD_CONTAINER" curl \
+    --fail --silent --show-error --connect-timeout 2 --max-time 10 \
+    --noproxy '*' --resolve "origin.test:80:$ORIGIN_IP" \
+    --output /tmp/stream.body http://origin.test/stream \
+    >"$TMP_DIR/stream-client.stdout" 2>"$TMP_DIR/stream-client.stderr" &
+STREAM_CLIENT_PID=$!
+STREAM_INCREMENTAL=0
+for _ in {1..100}; do
+    stream_size=$(docker exec "$WORKLOAD_CONTAINER" \
+        stat -c '%s' /tmp/stream.body 2>/dev/null || printf '0\n')
+    if (( stream_size > 0 && stream_size < STREAM_SIZE )) \
+        && kill -0 "$STREAM_CLIENT_PID" 2>/dev/null; then
+        STREAM_INCREMENTAL=1
+        break
+    fi
+    kill -0 "$STREAM_CLIENT_PID" 2>/dev/null || break
+    sleep 0.05
+done
+(( STREAM_INCREMENTAL == 1 )) \
+    || fail "stream response was not observable incrementally before completion"
+wait "$STREAM_CLIENT_PID" || fail "incremental stream request failed"
+stream_sha=$(docker exec "$WORKLOAD_CONTAINER" sha256sum /tmp/stream.body | awk '{print $1}')
+[[ $stream_sha == "$expected_stream_sha" ]] || fail "streaming response digest mismatch"
+
+assert_workload_relay_alive
+if docker exec --user 65534:65534 "$WORKLOAD_CONTAINER" curl \
+    --fail --silent --connect-timeout 1 --max-time 2 --noproxy '*' \
+    "http://$ORIGIN_IP:8080/escape" >/dev/null 2>&1; then
+    fail "direct non-protected egress bypassed the fail-closed firewall"
+fi
+assert_workload_relay_alive
+
+ROTATION_STREAM_SIZE=$((16 * 1024 * 512))
+docker exec "$WORKLOAD_CONTAINER" rm -f /tmp/identity-rotation-stream.body
+docker exec --user 65534:65534 "$WORKLOAD_CONTAINER" curl \
+    --fail --silent --show-error --connect-timeout 2 --max-time 30 \
+    --noproxy '*' --resolve "origin.test:80:$ORIGIN_IP" \
+    --output /tmp/identity-rotation-stream.body \
+    http://origin.test/identity-rotation-stream \
+    >"$TMP_DIR/identity-rotation-client.stdout" \
+    2>"$TMP_DIR/identity-rotation-client.stderr" &
+ACTIVE_CLIENT_PID=$!
+ROTATION_STREAM_STARTED=0
+for _ in {1..100}; do
+    rotation_size=$(docker exec "$WORKLOAD_CONTAINER" \
+        stat -c '%s' /tmp/identity-rotation-stream.body 2>/dev/null || printf '0\n')
+    if (( rotation_size > 0 && rotation_size < ROTATION_STREAM_SIZE )) \
+        && kill -0 "$ACTIVE_CLIENT_PID" 2>/dev/null; then
+        ROTATION_STREAM_STARTED=1
+        break
+    fi
+    kill -0 "$ACTIVE_CLIENT_PID" 2>/dev/null || break
+    sleep 0.05
+done
+(( ROTATION_STREAM_STARTED == 1 )) \
+    || fail "identity-bound stream did not start before resolver reload"
+
+NEXT_IDENTITY_TOKEN=$(openssl rand -hex 24)
+[[ $NEXT_IDENTITY_TOKEN =~ ^[0-9a-f]{48}$ ]] \
+    || fail "could not create the replacement workload bearer"
+printf '%s\n' "$NEXT_IDENTITY_TOKEN" >>"$BEARER_HISTORY"
+printf '%s' "$NEXT_IDENTITY_TOKEN" >"$IDENTITY_TOKEN_FILE.next"
+chmod 0600 "$IDENTITY_TOKEN_FILE.next"
+mv -f -- "$IDENTITY_TOKEN_FILE.next" "$IDENTITY_TOKEN_FILE"
+kill -HUP "$ACL_PID"
+for _ in {1..200}; do
+    grep -q 'configuration reload completed successfully' \
+        "$TMP_DIR/logs/acl-proxy.log" 2>/dev/null && break
+    kill -0 "$ACL_PID" 2>/dev/null || fail "ACL Proxy exited during resolver reload"
+    sleep 0.05
+done
+grep -q 'configuration reload completed successfully' \
+    "$TMP_DIR/logs/acl-proxy.log" 2>/dev/null \
+    || fail "ACL Proxy did not report successful resolver reload"
+assert_workload_relay_alive
+
+for _ in {1..100}; do
+    kill -0 "$ACTIVE_CLIENT_PID" 2>/dev/null || break
+    sleep 0.05
+done
+kill -0 "$ACTIVE_CLIENT_PID" 2>/dev/null \
+    && fail "old-generation stream survived resolver reload"
+if wait "$ACTIVE_CLIENT_PID"; then
+    fail "old-generation stream completed after resolver reload"
+fi
+ACTIVE_CLIENT_PID=
+rotation_size=$(docker exec "$WORKLOAD_CONTAINER" \
+    stat -c '%s' /tmp/identity-rotation-stream.body)
+(( rotation_size > 0 && rotation_size < ROTATION_STREAM_SIZE )) \
+    || fail "resolver reload did not interrupt the identity-bound stream"
+assert_workload_relay_alive
+if request_http http://origin.test/old-token-after-reload >/dev/null 2>&1; then
+    fail "old workload bearer remained valid after resolver reload"
+fi
+assert_workload_relay_alive
+capture_workload_observations old-bearer
+scan_observable_secrets
+
+docker rm -f "$WORKLOAD_CONTAINER" >/dev/null
+ACTIVE_BEARER=$NEXT_IDENTITY_TOKEN
+unset IDENTITY_TOKEN NEXT_IDENTITY_TOKEN
+start_workload
+assert_workload_relay_alive
+assert_workload_launcher_bearer_removed
+body=$(request_http http://origin.test/rotated)
+[[ $body == 'origin:/rotated:identity=absent' ]] \
+    || fail "replacement workload bearer did not authenticate"
+
+OLD_HOST_HTTP_ID=$(stat -Lc '%d:%i' "$HTTP_SOCKET")
+OLD_HOST_HTTPS_ID=$(stat -Lc '%d:%i' "$HTTPS_SOCKET")
+OLD_WORKLOAD_HTTP_ID=$(docker exec "$WORKLOAD_CONTAINER" \
+    stat -Lc '%d:%i' /run/acl-proxy/transparent-http.sock)
+OLD_WORKLOAD_HTTPS_ID=$(docker exec "$WORKLOAD_CONTAINER" \
+    stat -Lc '%d:%i' /run/acl-proxy/transparent-https.sock)
+
+ACTIVE_STREAM_SIZE=$((16 * 1024 * 512))
+docker exec "$WORKLOAD_CONTAINER" rm -f /tmp/active-stream.body
+docker exec --user 65534:65534 "$WORKLOAD_CONTAINER" curl \
+    --fail --silent --show-error --connect-timeout 2 --max-time 30 \
+    --noproxy '*' --resolve "origin.test:80:$ORIGIN_IP" \
+    --output /tmp/active-stream.body http://origin.test/active-stream \
+    >"$TMP_DIR/active-client.stdout" 2>"$TMP_DIR/active-client.stderr" &
+ACTIVE_CLIENT_PID=$!
+ACTIVE_STREAM_STARTED=0
+for _ in {1..100}; do
+    active_size=$(docker exec "$WORKLOAD_CONTAINER" \
+        stat -c '%s' /tmp/active-stream.body 2>/dev/null || printf '0\n')
+    if (( active_size > 0 && active_size < ACTIVE_STREAM_SIZE )) \
+        && kill -0 "$ACTIVE_CLIENT_PID" 2>/dev/null; then
+        ACTIVE_STREAM_STARTED=1
+        break
+    fi
+    kill -0 "$ACTIVE_CLIENT_PID" 2>/dev/null || break
+    sleep 0.05
+done
+(( ACTIVE_STREAM_STARTED == 1 )) || fail "active stream did not start before proxy shutdown"
+
+stop_acl_proxy
+[[ -S $HTTP_SOCKET ]] || fail "ACL Proxy unexpectedly removed its published socket path"
+[[ -S $HTTPS_SOCKET ]] || fail "ACL Proxy unexpectedly removed its HTTPS socket path"
+
+for _ in {1..100}; do
+    kill -0 "$ACTIVE_CLIENT_PID" 2>/dev/null || break
+    sleep 0.05
+done
+kill -0 "$ACTIVE_CLIENT_PID" 2>/dev/null \
+    && fail "active stream did not terminate promptly after proxy shutdown"
+if wait "$ACTIVE_CLIENT_PID"; then
+    fail "active stream unexpectedly completed after proxy shutdown"
+fi
+ACTIVE_CLIENT_PID=
+active_size=$(docker exec "$WORKLOAD_CONTAINER" stat -c '%s' /tmp/active-stream.body)
+(( active_size > 0 && active_size < ACTIVE_STREAM_SIZE )) \
+    || fail "active stream was not observably incomplete after proxy shutdown"
+assert_workload_relay_alive
+
+if request_http http://origin.test/after-proxy-loss >/dev/null 2>&1; then
+    fail "HTTP traffic succeeded after host ACL Proxy loss"
+fi
+if request_https https://origin.test/after-proxy-loss >/dev/null 2>&1; then
+    fail "HTTPS traffic succeeded after host ACL Proxy loss"
+fi
+if docker exec --user 65534:65534 "$WORKLOAD_CONTAINER" curl \
+    --fail --silent --connect-timeout 1 --max-time 2 --noproxy '*' \
+    "http://$ORIGIN_IP:8080/escape" >/dev/null 2>&1; then
+    fail "host proxy loss enabled a direct-network fallback"
+fi
+assert_workload_relay_alive
+
+rm -f -- "$HTTP_SOCKET" "$HTTPS_SOCKET"
+start_acl_proxy second
+NEW_HOST_HTTP_ID=$(stat -Lc '%d:%i' "$HTTP_SOCKET")
+NEW_HOST_HTTPS_ID=$(stat -Lc '%d:%i' "$HTTPS_SOCKET")
+[[ $NEW_HOST_HTTP_ID != "$OLD_HOST_HTTP_ID" ]] \
+    || fail "rebound HTTP socket reused the stale host inode"
+[[ $NEW_HOST_HTTPS_ID != "$OLD_HOST_HTTPS_ID" ]] \
+    || fail "rebound HTTPS socket reused the stale host inode"
+
+[[ $(docker exec "$WORKLOAD_CONTAINER" stat -Lc '%d:%i' \
+    /run/acl-proxy/transparent-http.sock) == "$OLD_WORKLOAD_HTTP_ID" ]] \
+    || fail "running workload HTTP mount stopped referencing its pinned inode"
+[[ $(docker exec "$WORKLOAD_CONTAINER" stat -Lc '%d:%i' \
+    /run/acl-proxy/transparent-https.sock) == "$OLD_WORKLOAD_HTTPS_ID" ]] \
+    || fail "running workload HTTPS mount stopped referencing its pinned inode"
+assert_workload_relay_alive
+if request_http http://origin.test/still-pinned >/dev/null 2>&1; then
+    fail "running workload unexpectedly reconnected to the rebound HTTP socket"
+fi
+if request_https https://origin.test/still-pinned >/dev/null 2>&1; then
+    fail "running workload unexpectedly reconnected to the rebound HTTPS socket"
+fi
+assert_workload_relay_alive
+
+capture_workload_observations pinned-workload
+scan_observable_secrets
+docker rm -f "$WORKLOAD_CONTAINER" >/dev/null
+start_workload
+assert_workload_relay_alive
+assert_workload_launcher_bearer_removed
+NEW_WORKLOAD_HTTP_ID=$(docker exec "$WORKLOAD_CONTAINER" \
+    stat -Lc '%d:%i' /run/acl-proxy/transparent-http.sock)
+NEW_WORKLOAD_HTTPS_ID=$(docker exec "$WORKLOAD_CONTAINER" \
+    stat -Lc '%d:%i' /run/acl-proxy/transparent-https.sock)
+[[ $NEW_WORKLOAD_HTTP_ID != "$OLD_WORKLOAD_HTTP_ID" ]] \
+    || fail "recreated workload retained the stale HTTP socket inode"
+[[ $NEW_WORKLOAD_HTTPS_ID != "$OLD_WORKLOAD_HTTPS_ID" ]] \
+    || fail "recreated workload retained the stale HTTPS socket inode"
+body=$(request_http http://origin.test/recovered)
+[[ $body == 'origin:/recovered:identity=absent' ]] \
+    || fail "HTTP did not recover after workload recreation"
+https_body=$(request_https https://origin.test/recovered)
+[[ $https_body == 'origin:/recovered:identity=absent' ]] \
+    || fail "HTTPS did not recover after workload recreation"
+docker stop --time 15 "$WORKLOAD_CONTAINER" >"$TMP_DIR/final-workload.stop" \
+    || fail "final workload consumer did not stop cleanly"
+[[ $(docker inspect "$WORKLOAD_CONTAINER" --format '{{.State.Running}}') == false ]] \
+    || fail "final workload container remained running after stop"
+[[ $(docker inspect "$WORKLOAD_CONTAINER" --format '{{.State.ExitCode}}') != 137 ]] \
+    || fail "final workload consumer required forced termination"
+stop_acl_proxy
+capture_workload_observations final-workload
+scan_observable_secrets
+
+printf '%s\n' \
+    "relay-consumer=$RELAY_CONSUMER" \
+    "access-path=iptables-redirect-so-original-dst-awaf-unix" \
+    "http-allow=passed" \
+    "https-mitm=passed" \
+    "parent-proxy=passed" \
+    "parent-connect=passed" \
+    "identity-authentication=passed" \
+    "protected-carrier-stripping=passed" \
+    "token-rotation-resolver-reload=passed" \
+    "observable-secret-scan=passed" \
+    "http1-downstream-keepalive=passed" \
+    "deny-before-parent=passed" \
+    "incremental-streaming=passed" \
+    "active-stream-proxy-loss=passed" \
+    "proxy-loss-fail-closed=passed" \
+    "workload-isolation=passed" \
+    "linux-socket-realization=pinned_inode" \
+    "pinned-inode-rebind=passed" \
+    "workload-recreate-recovery=passed" \
+    "acl-repository-sha=$EXPECTED_ACL_SHA" \
+    "agent-protocols-repository-sha=$AGENT_PROTOCOLS_SHA" \
+    "access-runtime-repository-sha=$EXPECTED_ACCESS_RUNTIME_SHA" \
+    "aw-repository-sha=$EXPECTED_AW_SHA" \
+    "base-image-id=$BASE_IMAGE_ID" \
+    "workload-image-id=$WORKLOAD_IMAGE_ID" \
+    "acl-proxy-sha256=$(sha256sum "$ACL_PROXY_BIN" | awk '{print $1}')" \
+    "aw-container-agent-sha256=$(sha256sum "$AGENT_BIN" | awk '{print $1}')" \
+    "acl-access-flow-relay-sha256=$(sha256sum "$RELAY_BIN" | awk '{print $1}')" \
+    "aw-firewall-sha256=$(sha256sum "$FIREWALL" | awk '{print $1}')"
+printf '%s\n' 'transparent-uds-stack-smoke=passed'
+SUCCESS=1

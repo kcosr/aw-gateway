@@ -1,0 +1,5 @@
+schema_version = 1
+
+[dependencies.access-runtime]
+commit = "67f42e019d3f4ddca7e0d02fcf6475af1964ea2e"
+tree = "b59af880dde9fead581573b48e74a110340d8947"

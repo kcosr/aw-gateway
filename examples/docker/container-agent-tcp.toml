@@ -1,0 +1,48 @@
+# Opt-in IPv4 TCP interception example. Replace the documentation DNS address,
+# install the firewall asset at the command path, and expose all three Unix
+# sockets through Gateway host_socket_exposures. Configure deny-by-default TCP
+# flow rules on the proxy and run the firewall install action with the same
+# arguments during privileged bootstrap before starting the agent/workloads. See docs/guides/firewall.md.
+schema_version = "1"
+
+[container_agent.access_flow_relay]
+setup_timeout = "2s"
+drain_timeout = "10s"
+max_connections = 1024
+copy_buffer_bytes_per_direction = 16384
+start_after_services = ["transparent-firewall"]
+
+[container_agent.access_flow_relay.presentation]
+kind = "bearer_environment"
+variable = "AW_IDENTITY_TOKEN"
+
+[[container_agent.access_flow_relay.routes]]
+name = "http"
+listen = "127.0.0.1:3128"
+allowed_destination_ports = [80, 8080]
+[container_agent.access_flow_relay.routes.transport]
+kind = "unix"
+path = "/run/acl-proxy/transparent-http.sock"
+
+[[container_agent.access_flow_relay.routes]]
+name = "https"
+listen = "127.0.0.1:3129"
+allowed_destination_ports = [443, 8443]
+[container_agent.access_flow_relay.routes.transport]
+kind = "unix"
+path = "/run/acl-proxy/transparent-https.sock"
+
+[[container_agent.access_flow_relay.routes]]
+name = "tcp"
+listen = "127.0.0.1:3130"
+allowed_destination_ports = "any"
+[container_agent.access_flow_relay.routes.transport]
+kind = "unix"
+path = "/run/acl-proxy/transparent-tcp.sock"
+
+[[container_agent.services]]
+name = "transparent-firewall"
+required = true
+user = "root"
+command = ["/usr/local/bin/aw-transparent-uds-firewall", "watch", "--dns-server", "192.0.2.53", "--http-destination-ports", "80,8080", "--https-destination-ports", "443,8443", "--tcp-port", "3130"]
+health_check = { type = "process" }

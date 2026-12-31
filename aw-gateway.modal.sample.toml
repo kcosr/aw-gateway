@@ -1,0 +1,66 @@
+# See docs/guides/modal.md. Replace the controller paths and both IDs.
+schema_version = "1"
+
+[modal]
+# Only set helper for an explicitly installed standalone helper.
+# helper = "/opt/aw-modal/bin/aw-modal-helper"
+config_file = "/var/lib/aw-builder/private/modal.toml"
+profile = "builder"
+environment = "development"
+app = "builds"
+app_id = "ap-Example"
+# proxy_url = "http://proxy.example.org:8080"
+# ca_file = "/etc/aw-gateway/ca.pem"
+
+[target_templates.build-vm]
+kind = "modal"
+mode = "ephemeral"
+image = "im-Example"
+max_lifetime = "4h"
+# New VMs block networking by default. Set true to allow normal VM networking.
+# network_enabled = false
+
+[target_templates.build-vm.modal]
+workdir = "/work"
+idle_timeout = "30m"
+exec_timeout = "1h"
+max_sandboxes = 2
+
+[target_templates.build-vm.vars.cpu]
+type = "enum"
+values = ["2", "4", "8", "16"]
+default = "4"
+description = "Requested physical CPU cores"
+
+[target_templates.build-vm.vars.memory]
+type = "enum"
+values = ["4096", "8192", "16384", "32768"]
+default = "8192"
+description = "Requested RAM in MiB"
+
+[target_templates.build-vm.resources]
+cpu = "{var.cpu}"
+cpu_limit = 16
+memory_mib = "{var.memory}"
+memory_limit_mib = 32768
+
+# Choose from the menus once with up --var cpu=8 --var memory=16384.
+[targets.builder]
+kind = "modal"
+use = ["build-vm"]
+
+# Optional second pool. Both requests are fixed and the VM is still ephemeral.
+[targets.fixed]
+kind = "modal"
+use = ["build-vm"]
+
+[targets.fixed.resources]
+cpu = 8
+memory_mib = 16384
+
+# Launch variables apply separately to each invocation.
+[launches.compile]
+target = "builder"
+cwd = "/work/src"
+command = ["make", "-j2", "{var.goal}"]
+vars.goal = { type = "enum", values = ["all", "test"], default = "all" }
