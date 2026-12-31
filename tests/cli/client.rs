@@ -2,7 +2,7 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use tempfile::tempdir;
 
-use crate::helpers::{gateway_sample_for_test, write_executable};
+use crate::helpers::{gateway_sample_for_test, gateway_with_home, write_executable};
 
 #[test]
 fn client_config_honors_local_listen_mode() {
@@ -391,13 +391,11 @@ fn add_key_installs_to_host_and_container() {
     )
     .unwrap();
 
-    Command::cargo_bin("aw-gateway")
-        .unwrap()
+    gateway_with_home(&home)
         .arg("--config")
         .arg(&config)
         .args(["add-key", "default", "--public-key"])
         .arg(&pubkey)
-        .env("AW_GATEWAY_TEST_HOME", &home)
         .assert()
         .success()
         .stdout(predicate::str::contains("host=added; container=added"));
@@ -409,13 +407,11 @@ fn add_key_installs_to_host_and_container() {
     assert_eq!(host_authorized, expected);
     assert_eq!(container_authorized, expected);
 
-    Command::cargo_bin("aw-gateway")
-        .unwrap()
+    gateway_with_home(&home)
         .arg("--config")
         .arg(&config)
         .args(["add-key", "default", "--public-key"])
         .arg(&pubkey)
-        .env("AW_GATEWAY_TEST_HOME", &home)
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -433,11 +429,9 @@ fn add_key_ssh_dispatch_accepts_crlf_stdin() {
     let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey test";
 
     for (ending, status) in [("\r\n", "added"), ("\n", "duplicate")] {
-        Command::cargo_bin("aw-gateway")
-            .unwrap()
+        gateway_with_home(&home)
             .arg("--config")
             .arg(&config)
-            .env("AW_GATEWAY_TEST_HOME", &home)
             .env("SSH_ORIGINAL_COMMAND", "add-key default --public-key -")
             .write_stdin(format!("{key}{ending}"))
             .assert()
@@ -471,13 +465,11 @@ fn add_host_key_installs_only_host() {
     )
     .unwrap();
 
-    Command::cargo_bin("aw-gateway")
-        .unwrap()
+    gateway_with_home(&home)
         .arg("--config")
         .arg(&config)
         .args(["add-host-key", "--public-key"])
         .arg(&pubkey)
-        .env("AW_GATEWAY_TEST_HOME", &home)
         .assert()
         .success()
         .stdout(predicate::str::contains("added"));

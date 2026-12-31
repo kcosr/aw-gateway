@@ -322,6 +322,10 @@ fn ensure_storage_conf_writes_shared_store_fallback() {
 
     Command::new(asset("ensure-storage-conf"))
         .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("AW_STORAGE_CONF")
+        .env_remove("AW_STORAGE_CONF_TEMPLATE")
+        .env_remove("AW_SHARED_IMAGE_STORE")
         .args(["--shared-store", shared_store.to_str().unwrap()])
         .assert()
         .success();

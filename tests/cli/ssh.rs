@@ -3,7 +3,8 @@ use predicates::prelude::*;
 use tempfile::tempdir;
 
 use crate::helpers::{
-    gateway_sample_for_test, gateway_sample_with_transfer_denied, launch_config_for_test,
+    gateway_sample_for_test, gateway_sample_with_transfer_denied, gateway_with_home,
+    launch_config_for_test,
 };
 
 #[test]
@@ -139,12 +140,10 @@ legacy_scp = "allow"
     std::fs::create_dir_all(&default_dir).unwrap();
     std::fs::write(default_dir.join("default-target"), "permissive\n").unwrap();
 
-    Command::cargo_bin("aw-gateway")
-        .unwrap()
+    gateway_with_home(&home)
         .arg("--config")
         .arg(&config)
         .env("SSH_ORIGINAL_COMMAND", "internal-sftp")
-        .env("AW_GATEWAY_TEST_HOME", &home)
         .assert()
         .failure()
         .stderr(predicate::str::contains("sftp is not allowed"));
@@ -242,12 +241,10 @@ default = "2"
     );
     std::fs::write(&config, sample).unwrap();
 
-    Command::cargo_bin("aw-gateway")
-        .unwrap()
+    gateway_with_home(&home)
         .arg("--config")
         .arg(&config)
         .env("SSH_ORIGINAL_COMMAND", "targets --json")
-        .env("AW_GATEWAY_TEST_HOME", &home)
         .assert()
         .success()
         .stdout(predicate::str::contains("\"target\": \"default\""))

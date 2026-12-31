@@ -5,7 +5,7 @@ use predicates::prelude::*;
 use tempfile::tempdir;
 
 use crate::helpers::{
-    gateway_sample_for_test, interrupted_cleanup_config,
+    gateway_sample_for_test, gateway_with_home, interrupted_cleanup_config,
     interrupted_cleanup_config_with_idle_grace, interruptible_runtime_script, signal_process,
     wait_for_file, write_executable,
 };
@@ -237,36 +237,32 @@ name = "fedora-dev"
     );
     std::fs::write(&config, sample).unwrap();
 
-    Command::cargo_bin("aw-gateway")
-        .unwrap()
+    let saved = home.join(".config/aw-gateway/default-target");
+    gateway_with_home(&home)
         .arg("--config")
         .arg(&config)
         .args(["set-default", "other"])
-        .env("AW_GATEWAY_TEST_HOME", &home)
         .assert()
         .success()
         .stdout(predicate::str::contains("other"));
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "other\n");
 
-    Command::cargo_bin("aw-gateway")
-        .unwrap()
+    gateway_with_home(&home)
         .arg("--config")
         .arg(&config)
         .arg("show-default")
-        .env("AW_GATEWAY_TEST_HOME", &home)
         .assert()
         .success()
         .stdout(predicate::str::contains("other"));
 
-    Command::cargo_bin("aw-gateway")
-        .unwrap()
+    gateway_with_home(&home)
         .arg("--config")
         .arg(&config)
         .arg("reset-default")
-        .env("AW_GATEWAY_TEST_HOME", &home)
         .assert()
         .success()
         .stdout(predicate::str::contains("default"));
-    assert!(!home.join(".config/aw-gateway/default-target").exists());
+    assert!(!saved.exists());
 }
 
 #[test]
