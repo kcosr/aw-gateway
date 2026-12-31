@@ -15,6 +15,11 @@ See [transfer policy](#transfer-policy-and-dispatch-permissions) before
 allowing file transfers or shell commands. Modal supports only the
 [local CLI](guides/modal.md).
 
+To let developers enable core files in managed SSH sessions, see
+[`preserve_ssh_core_limit`](services.md#core-limits-for-development).
+This applies to all logins through the container daemon. A command
+dispatched by host SSH directly to runtime exec uses the engine's limits.
+
 ## Connect through a managed host
 
 Follow the [Podman](guides/podman.md) or [Docker](guides/docker.md)

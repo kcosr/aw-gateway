@@ -3,6 +3,7 @@ use crate::config::{
     EnvValue, HealthCheck, LoggingConfig, RestartPolicy, ServiceConfig, parse_duration,
 };
 use crate::health_probe::{JsonFieldCheck, check_json_fields, http_get};
+use crate::process_security::child_command;
 use crate::rotating_log::{RotationState, RotationStep};
 use crate::service_enablement::UserMarker;
 use crate::template::{self, Vars};
@@ -33,6 +34,7 @@ pub(super) struct ManagedService {
     state_dir: PathBuf,
     logging: LoggingConfig,
     identity_token: Option<Arc<SensitiveBearer>>,
+    core_limit: libc::rlim_t,
     pub(super) child: Mutex<Option<Child>>,
     pub(super) stopping: AtomicBool,
     restart_count: AtomicUsize,
@@ -88,20 +90,28 @@ impl fmt::Debug for ManagedService {
 impl ManagedService {
     #[cfg(test)]
     pub(super) fn new(config: ServiceConfig, state_dir: PathBuf, logging: LoggingConfig) -> Self {
-        Self::new_with_identity_token(config, state_dir, logging, None)
+        Self::configured(config, state_dir, logging, None, 0)
     }
 
-    pub(super) fn new_with_identity_token(
+    pub(super) fn configured(
         config: ServiceConfig,
         state_dir: PathBuf,
         logging: LoggingConfig,
         identity_token: Option<Arc<SensitiveBearer>>,
+        core_limit: libc::rlim_t,
     ) -> Self {
         let marker = config
             .enablement
             .as_ref()
             .map(|_| resolve_user_marker(&config).map_err(|err| err.to_string()));
-        Self::with_marker(config, state_dir, logging, identity_token, marker)
+        Self::with_marker(
+            config,
+            state_dir,
+            logging,
+            identity_token,
+            core_limit,
+            marker,
+        )
     }
 
     fn with_marker(
@@ -109,6 +119,7 @@ impl ManagedService {
         state_dir: PathBuf,
         logging: LoggingConfig,
         identity_token: Option<Arc<SensitiveBearer>>,
+        core_limit: libc::rlim_t,
         marker: Option<Result<UserMarker, String>>,
     ) -> Self {
         let (lifecycle, error) = match marker.as_ref() {
@@ -125,6 +136,7 @@ impl ManagedService {
             state_dir,
             logging,
             identity_token,
+            core_limit,
             child: Mutex::new(None),
             stopping: AtomicBool::new(false),
             restart_count: AtomicUsize::new(0),
@@ -728,7 +740,7 @@ async fn start_service_with_shutdown(
     let vars = service.vars();
     let command_argv = template::render_argv(&service.config.command, &vars)?;
     let identity = resolve_service_user(&service.config.user)?;
-    let mut command = Command::new(&command_argv[0]);
+    let mut command = Command::from(child_command(&command_argv[0], service.core_limit));
     command.args(&command_argv[1..]);
     command.env_clear();
     command.env(
@@ -1108,6 +1120,7 @@ mod tests {
 
     fn service_config(name: &str, command: Vec<String>) -> ServiceConfig {
         ServiceConfig {
+            preserve_core_limit: None,
             name: name.to_string(),
             required: true,
             enablement: None,
@@ -1157,6 +1170,7 @@ mod tests {
             dir.path().to_path_buf(),
             LoggingConfig::default(),
             None,
+            0,
             Some(Ok(marker)),
         ));
         let state = Arc::new(AgentState::new(
@@ -1308,6 +1322,7 @@ mod tests {
             dir.path().to_path_buf(),
             LoggingConfig::default(),
             None,
+            0,
             Some(Err("initial NSS lookup failed".into())),
         );
         assert_eq!(
@@ -1380,6 +1395,46 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(service.child.lock().await.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn marker_reenable_keeps_the_service_core_limit() {
+        let mut limits = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limits) },
+            0
+        );
+        let hard = limits.rlim_max.min(1 << 20);
+        let (dir, mut service, state, marker) = conditional_fixture(
+            "grep '^Max core file size' /proc/self/limits >> limits",
+            RestartPolicy::Never,
+        );
+        Arc::get_mut(&mut service).unwrap().core_limit = hard;
+        let worker = tokio::spawn(conditional_supervisor(
+            service.clone(),
+            vec![],
+            state,
+            Duration::from_millis(10),
+        ));
+        for _ in 0..2 {
+            std::fs::write(&marker, "").unwrap();
+            await_state(&service, Lifecycle::Exited).await;
+            std::fs::remove_file(&marker).unwrap();
+            await_state(&service, Lifecycle::Disabled).await;
+        }
+        service.stop().await;
+        worker.await.unwrap();
+        let output = std::fs::read_to_string(dir.path().join("limits")).unwrap();
+        assert_eq!(output.lines().count(), 2);
+        for row in output.lines() {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            assert_eq!(fields[4], "0");
+            assert_eq!(fields[5], hard.to_string());
+        }
     }
 
     #[tokio::test]
@@ -1794,11 +1849,12 @@ mod tests {
             },
         );
         let bearer = Arc::new(SensitiveBearer::new(bearer_value).unwrap());
-        let service = ManagedService::new_with_identity_token(
+        let service = ManagedService::configured(
             config,
             dir.path().to_path_buf(),
             LoggingConfig::default(),
             Some(bearer),
+            0,
         );
 
         let debug = format!("{service:?}");

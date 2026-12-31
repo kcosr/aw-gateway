@@ -2,7 +2,13 @@
 
 ## [Unreleased]
 
-_No unreleased changes._
+### Added
+
+- Let managed SSH sessions and individual services raise their soft core
+  limit up to the runtime's ceiling. Enable [core limits for development](docs/services.md#core-limits-for-development)
+  with `preserve_ssh_core_limit` or `preserve_core_limit` and recreate the
+  container when the selection changes. Both settings default to off.
+  ([#3](https://github.com/kcosr/aw-gateway/pull/3))
 
 ## [0.11.1] - 2026-12-31
 

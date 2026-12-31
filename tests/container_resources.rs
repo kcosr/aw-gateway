@@ -2,6 +2,8 @@
 //! The engine derives native limits from argv independently of the label.
 #[path = "container_resources/admission.rs"]
 mod admission;
+#[path = "container_resources/core_limits.rs"]
+mod core_limits;
 #[path = "container_resources/evidence.rs"]
 mod evidence;
 #[path = "container_resources/lifecycle.rs"]

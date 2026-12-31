@@ -1616,6 +1616,7 @@ MC4CAQAwBQYDK2VwBCIEIGRXBokZ2/yO2kASVZKtUVGnOwIM7kZJKJgugoeMCRxd
     fn dependency_service(name: &str) -> Arc<ManagedService> {
         Arc::new(ManagedService::new(
             ServiceConfig {
+                preserve_core_limit: None,
                 name: name.into(),
                 required: true,
                 user: "root".into(),
@@ -3437,6 +3438,7 @@ MC4CAQAwBQYDK2VwBCIEIGRXBokZ2/yO2kASVZKtUVGnOwIM7kZJKJgugoeMCRxd
         let (control, commands) = RelayControl::configured(&config);
         let dependent = Arc::new(ManagedService::new(
             ServiceConfig {
+                preserve_core_limit: None,
                 name: "relay-dependent".into(),
                 required: true,
                 user: "root".into(),

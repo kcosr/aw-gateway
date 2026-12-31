@@ -12,6 +12,7 @@ import sys
 
 FAULT = Path("fault").read_text() if Path("fault").exists() else ""
 RECORD = "io.aw-gateway.resources"
+CORE_SERVICES = "io.aw-gateway.core-services.v1"
 
 
 def capabilities(kind, args):
@@ -47,6 +48,8 @@ def after_start(args, container):
     labels = container["Config"]["Labels"]
     if FAULT == "ignored-network":
         container["HostConfig"]["NetworkMode"] = "bridge"
+    elif FAULT == "unexpected-core-services":
+        labels[CORE_SERVICES] = "private-canary"
     elif FAULT == "missing-evidence":
         del container["HostConfig"]
     elif FAULT == "ignored-memory":
@@ -67,12 +70,15 @@ def between_inspects(container, file):
         Path("next-instance").rename(file)
     elif FAULT == "disappeared":
         file.unlink()
-    elif FAULT in ("exited", "exited-unsupported", "replaced", "changed-limit", "changed-network"):
+    elif FAULT in ("exited", "exited-unsupported", "replaced", "changed-limit",
+                   "changed-network", "changed-core-services"):
         next_instance = json.loads(file.read_text())
         if FAULT in ("exited", "exited-unsupported"):
             next_instance["State"] = {"Status": "exited", "Running": False, "Pid": 0}
         elif FAULT == "changed-network":
             next_instance["HostConfig"]["NetworkMode"] = "bridge"
+        elif FAULT == "changed-core-services":
+            next_instance["Config"]["Labels"][CORE_SERVICES] = "private-canary"
         elif FAULT == "replaced":
             next_instance["Id"] = "b" * 64
         else:

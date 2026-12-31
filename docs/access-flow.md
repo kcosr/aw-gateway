@@ -258,9 +258,12 @@ container mode.
 ## Identity tokens
 
 `bearer_environment` makes the gateway provision its existing host identity
-token under the configured agent variable. Bootstrap disables core/dump
-capture before any work and runs bootstrap steps with cleared environments.
-The agent reapplies that hardening, consumes and removes the variable before
+token under the configured agent variable. On Linux, bootstrap and the
+agent each disable dumpability and set the soft core limit to zero on
+entry. They retain the hard limit only to pass it to [selected services](services.md#core-limits-for-development).
+Bootstrap steps always get cleared environments and zero soft and hard
+limits. Services that inherit the deployment token must keep both limits
+at zero. The agent consumes and removes the variable before
 starting runtime threads, and does not expose the source or bearer through
 status, logs or workload sessions. [Explicit service inheritance](services.md#service-environment)
 is a separate opt-in. A missing or invalid

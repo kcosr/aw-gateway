@@ -84,6 +84,14 @@ name = "{image_slug}"
 # LD_PRELOAD, or DOCKER_HOST because those values are passed as runtime argv.
 # session_env_inherit = ["GIT_ASKPASS", "GIT_TERMINAL_PROMPT"]
 
+# A supervised development service can retain the runtime's hard core
+# limit. See docs/services.md#core-limits-for-development for managed SSH.
+# [[targets.default.container_agent.services]]
+# name = "worker"
+# user = "{container_user}"
+# command = ["/usr/local/bin/worker"]
+# preserve_core_limit = true
+
 # Optional per-container limits. Uncomment both tables together for a new
 # container on a host that supports CPU and memory limits. Choose a size with
 # aw-gateway up default --var cores=8 or omit --var for the four-core default.

@@ -1,8 +1,9 @@
 use super::Runtime;
 use super::published_port::published_port_bind_conflict;
 use crate::config::{
-    CONTAINER_NETWORK_LABEL, ContainerMountConfig, ContainerMountMode, ContainerRuntimeType,
-    LocalSshBackend, TargetMode, validate_container_network_args,
+    CONTAINER_CORE_SERVICES_LABEL, CONTAINER_NETWORK_LABEL, ContainerMountConfig,
+    ContainerMountMode, ContainerRuntimeType, LocalSshBackend, TargetMode,
+    validate_container_core_args, validate_container_network_args,
 };
 use crate::context::{context_from_labels, context_label_key};
 use crate::runtime::{self, ContainerInspect, ContainerMountSpec, ContainerRunSpec};
@@ -265,7 +266,7 @@ impl Runtime {
         validate_bind_mount_path("container_home", &self.identity.container_home)?;
         let workspace_container_path = self.paths.workspace_container_path.clone();
         validate_bind_mount_path("workspace.container_path", &workspace_container_path)?;
-        let command = if self.agent_enabled() {
+        let mut command = if self.agent_enabled() {
             if self.target.container_bootstrap.enabled {
                 vec![
                     self.render_value(&self.target.container_bootstrap.entrypoint)?,
@@ -292,6 +293,19 @@ impl Runtime {
             vec!["sleep".into(), "infinity".into()]
         };
         let mut labels = self.labels_with_exposure_manifest(prepared.exposure_manifest.as_deref());
+        if let Some(services) = &self.core_services {
+            command.splice(
+                1..1,
+                [
+                    crate::process_security::PRESERVE_CORE_FOR.into(),
+                    services.names.clone(),
+                ],
+            );
+            labels.insert(
+                CONTAINER_CORE_SERVICES_LABEL.into(),
+                services.digest.clone(),
+            );
+        }
         let mut extra_run_args = self.render_extra_run_args()?;
         if let Some(enabled) = self.target.network_enabled {
             labels.insert(CONTAINER_NETWORK_LABEL.into(), enabled.to_string());
@@ -560,6 +574,7 @@ impl Runtime {
             .iter()
             .map(|arg| self.render_value(arg))
             .collect::<anyhow::Result<Vec<_>>>()?;
+        validate_container_core_args(self.container_runtime.kind(), &args)?;
         if let Some(enabled) = self.target.network_enabled {
             validate_container_network_args(self.container_runtime.kind(), &args, enabled)?;
         }
