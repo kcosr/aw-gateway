@@ -96,8 +96,8 @@ fn set_core_limit(limit: &libc::rlimit) -> io::Result<()> {
     let rc = unsafe {
         libc::syscall(
             libc::SYS_prlimit64,
-            0,
-            libc::RLIMIT_CORE,
+            libc::c_long::from(0),
+            libc::c_long::from(libc::RLIMIT_CORE),
             limit as *const libc::rlimit,
             std::ptr::null_mut::<libc::rlimit>(),
         )
@@ -165,6 +165,25 @@ mod tests {
             .unwrap();
             assert_eq!(limits.validate(&["a".into(), "b".into()]).unwrap(), hard);
         }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn unsupported_opt_in_still_locks_both_limits() {
+        let mut locked = false;
+        let err = suppress_process_dumps_with(
+            || Ok(()),
+            || true,
+            || panic!("unsupported platforms must not read the inherited ceiling"),
+            |limit| {
+                assert_eq!((limit.rlim_cur, limit.rlim_max), (0, 0));
+                locked = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(locked);
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]

@@ -55,6 +55,28 @@ fn core_selection_is_canonical_at_creation_and_leaves_direct_commands_alone() {
 }
 
 #[test]
+fn new_container_can_mount_the_agent_file_published_after_admission() {
+    let f = Fixture::new(
+        "docker",
+        r#"
+container_mounts = [{ source = "{container_state_dir}/container-agent.toml", target = "/config/agent.toml", mode = "ro" }]
+"#,
+    );
+    f.change(
+        "container_agent.enabled = false",
+        "container_agent.enabled = true\ncontainer_agent.control_socket = false",
+    );
+    f.cli(&["up", "build"]).success();
+    let path = f.path("aw-gateway/work/.aw/containers/builder/container-agent.toml");
+    assert!(path.is_file());
+    assert!(
+        f.events("run")[0]
+            .iter()
+            .any(|arg| arg.contains(path.to_str().unwrap()))
+    );
+}
+
+#[test]
 fn revoking_all_grants_refuses_reuse_without_publishing_files_or_triggering_cleanup() {
     let f = managed();
     f.change(

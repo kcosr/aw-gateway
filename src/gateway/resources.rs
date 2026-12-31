@@ -201,7 +201,7 @@ impl Runtime {
         let expected = self.core_services.as_ref().map(|services| &services.digest);
         ensure!(
             inspect.config.labels.get(CONTAINER_CORE_SERVICES_LABEL) == expected,
-            "different core limit service selection. {RESTORE}"
+            "different core limit service selection (preserve_ssh_core_limit or preserve_core_limit). {RESTORE}"
         );
         Ok(())
     }

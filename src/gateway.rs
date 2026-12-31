@@ -1745,9 +1745,7 @@ impl Runtime {
             if self.agent_enabled() {
                 self.ensure_control_token()?;
             }
-            let mut prepared_inputs = self.prepare_container_inputs().await?;
             let (plan, selection) = self.readiness_after_preparation(admission).await?;
-            prepared_inputs.resources = selection;
             // Leave the current guest's configuration intact on admission refusal.
             if self.uses_ssh_access() {
                 self.write_sshd_session_env_config()?;
@@ -1759,6 +1757,9 @@ impl Runtime {
                     self.write_container_bootstrap_config()?;
                 }
             }
+            // Mount sources can reference the files just published.
+            let mut prepared_inputs = self.prepare_container_inputs().await?;
+            prepared_inputs.resources = selection;
             let inspect = self
                 .ensure_container_for_readiness_plan(
                     plan,
