@@ -1,3 +1,4 @@
+use assert_cmd::Command;
 use tempfile::TempDir;
 use toml::Value;
 
@@ -66,6 +67,16 @@ name = "{image_slug}"
 stop_when_idle = true
 remove_on_stop = false
 "#;
+
+pub(crate) fn gateway_with_home(home: &std::path::Path) -> Command {
+    let mut command = Command::cargo_bin("aw-gateway").unwrap();
+    // Both config overrides take precedence over the test user's home.
+    command
+        .env("AW_GATEWAY_TEST_HOME", home)
+        .env_remove("AW_GATEWAY_CONFIG_HOME")
+        .env_remove("XDG_CONFIG_HOME");
+    command
+}
 
 pub(crate) fn launch_config_for_test() -> &'static str {
     r#"

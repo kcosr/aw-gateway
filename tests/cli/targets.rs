@@ -1,8 +1,7 @@
-use assert_cmd::Command;
 use predicates::prelude::*;
 use tempfile::tempdir;
 
-use crate::helpers::gateway_sample_for_test;
+use crate::helpers::{gateway_sample_for_test, gateway_with_home};
 
 #[test]
 fn targets_cli_lists_configured_targets_without_starting_them() {
@@ -13,12 +12,10 @@ fn targets_cli_lists_configured_targets_without_starting_them() {
     let sample = gateway_sample_for_test(&dir, &workspace);
     std::fs::write(&config, sample).unwrap();
 
-    Command::cargo_bin("aw-gateway")
-        .unwrap()
+    gateway_with_home(&home)
         .arg("--config")
         .arg(&config)
         .arg("targets")
-        .env("AW_GATEWAY_TEST_HOME", &home)
         .assert()
         .success()
         .stdout(predicate::str::contains("TARGET"))
@@ -59,12 +56,10 @@ includes = ["config.d/*.toml"]
     )
     .unwrap();
 
-    let output = Command::cargo_bin("aw-gateway")
-        .unwrap()
+    let output = gateway_with_home(&home)
         .arg("--config")
         .arg(&config)
         .args(["targets", "--json"])
-        .env("AW_GATEWAY_TEST_HOME", &home)
         .assert()
         .success()
         .get_output()
