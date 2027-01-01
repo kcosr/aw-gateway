@@ -51,7 +51,10 @@ fn small_files_keep_their_contents_and_timestamps_in_both_directions() {
     for i in 0..128 {
         let path = source.join(format!("{i}.bin"));
         fs::write(&path, vec![i as u8; i]).unwrap();
-        fs::File::open(path).unwrap().set_modified(modified).unwrap();
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
     }
 
     let remote = f.remote("tree");
