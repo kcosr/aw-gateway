@@ -25,6 +25,8 @@ from the checkout or package root unless a guide says otherwise.
   and validated inputs.
 - [HTTP API](http-api.md) covers listener setup, permissions, requests,
   responses and WebSocket terminals for container targets.
+- [Self-hosted peer builds](guides/peer-builds.md) explains how to set up
+  the experimental session API, run a build remotely and recover its result.
 
 ## Configure and operate Gateway
 

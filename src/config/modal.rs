@@ -20,12 +20,17 @@ pub struct GatewayTargets {
     pub(super) templates: Inputs,
     pub(super) modal: BTreeMap<String, ModalTarget>,
     declarations: BTreeMap<String, ModalInput>,
+    /// Other Gateways this client can open sessions on. They inherit nothing.
+    #[cfg(feature = "peer")]
+    pub peers: BTreeMap<String, super::PeerTarget>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct Inputs {
     pub(super) containers: BTreeMap<String, TargetConfigInput>,
     modal: BTreeMap<String, ModalInput>,
+    #[cfg(feature = "peer")]
+    peers: BTreeMap<String, super::PeerTarget>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -102,6 +107,23 @@ impl Inputs {
                     value.validate_partial(&owner).context(owner)?;
                     inputs.modal.insert(name, value);
                 }
+                // Strict and complete by itself: no template, default or context applies.
+                #[cfg(feature = "peer")]
+                Some("peer") => {
+                    ensure!(
+                        section == "targets",
+                        "{owner} cannot be a peer: a peer is not a template"
+                    );
+                    validate_name(section, &name)?;
+                    let value: super::PeerTarget = toml::Value::Table(table)
+                        .try_into()
+                        .with_context(|| owner.clone())?;
+                    value.validate(&owner)?;
+                    inputs.peers.insert(name, value);
+                }
+                #[cfg(feature = "peer")]
+                _ => anyhow::bail!("{owner}.kind must be container, modal or peer"),
+                #[cfg(not(feature = "peer"))]
                 _ => anyhow::bail!("{owner}.kind must be container or modal"),
             }
         }
@@ -171,6 +193,8 @@ impl GatewayTargets {
             containers: targets.containers,
             declarations: targets.modal,
             modal,
+            #[cfg(feature = "peer")]
+            peers: targets.peers,
         })
     }
 }
@@ -190,6 +214,16 @@ impl Serialize for GatewayTargets {
             containers: &'a BTreeMap<String, TargetConfigInput>,
             #[serde(flatten)]
             modal: &'a BTreeMap<String, ModalInput>,
+            #[cfg(feature = "peer")]
+            #[serde(flatten)]
+            peers: BTreeMap<&'a str, Peer<'a>>,
+        }
+        #[cfg(feature = "peer")]
+        #[derive(Serialize)]
+        struct Peer<'a> {
+            kind: &'static str,
+            #[serde(flatten)]
+            target: &'a super::PeerTarget,
         }
         let mut map = serializer.serialize_map(Some(2))?;
         map.serialize_entry(
@@ -197,6 +231,8 @@ impl Serialize for GatewayTargets {
             &Section {
                 containers: &self.templates.containers,
                 modal: &self.templates.modal,
+                #[cfg(feature = "peer")]
+                peers: BTreeMap::new(),
             },
         )?;
         map.serialize_entry(
@@ -204,6 +240,20 @@ impl Serialize for GatewayTargets {
             &Section {
                 containers: &self.containers,
                 modal: &self.declarations,
+                #[cfg(feature = "peer")]
+                peers: self
+                    .peers
+                    .iter()
+                    .map(|(name, target)| {
+                        (
+                            name.as_str(),
+                            Peer {
+                                kind: "peer",
+                                target,
+                            },
+                        )
+                    })
+                    .collect(),
             },
         )?;
         map.end()

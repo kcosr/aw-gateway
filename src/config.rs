@@ -10,6 +10,8 @@ mod http;
 mod include;
 mod launch;
 mod modal;
+#[cfg(feature = "peer")]
+mod peer;
 mod resolver;
 mod resources;
 mod root;
@@ -37,6 +39,8 @@ pub use launch::{
 };
 pub(crate) use modal::validate_modal_command;
 pub use modal::{GatewayTargets, ModalConfig, ModalTarget};
+#[cfg(feature = "peer")]
+pub use peer::{HttpTable, PeerTarget};
 use resolver::{
     TemplateChainResolver, launch_template_dependencies, overlay_launch_template,
     overlay_target_template, target_template_dependencies,
@@ -96,8 +100,13 @@ pub struct GatewayConfig {
     pub modal: Option<ModalConfig>,
     #[serde(default)]
     pub logging: LoggingConfig,
+    #[cfg(not(feature = "peer"))]
     #[serde(default)]
     pub http: HttpConfig,
+    /// The peer listener's table, opaque here: the listener reads and checks it.
+    #[cfg(feature = "peer")]
+    #[serde(default, skip_serializing_if = "HttpTable::is_absent")]
+    pub http: HttpTable,
     #[serde(default)]
     pub ssh_dispatch: SshDispatchConfig,
     #[serde(default)]
@@ -202,13 +211,24 @@ impl GatewayConfig {
             template.validate_partial(name)?;
         }
         self.validate_launch_template_references()?;
-        if self.targets.containers.is_empty() && self.modal_targets().is_empty() {
+        // A client may have nothing but peers to reach.
+        #[cfg(feature = "peer")]
+        let remote_only = !self.targets.peers.is_empty();
+        #[cfg(not(feature = "peer"))]
+        let remote_only = false;
+        if self.targets.containers.is_empty() && self.modal_targets().is_empty() && !remote_only {
             anyhow::bail!("at least one target is required");
         }
         if let Some(name) = self.default_target() {
             validate_name("default_target", name)?;
             if self.modal_targets().contains_key(name) {
                 anyhow::bail!("default_target {name:?} must be a container target");
+            }
+            #[cfg(feature = "peer")]
+            if self.targets.peers.contains_key(name) {
+                anyhow::bail!(
+                    "default_target {name:?} must be a container target: name a peer explicitly"
+                );
             }
             if !self.targets.containers.contains_key(name) {
                 anyhow::bail!("default_target {name:?} is not defined in targets");
@@ -257,6 +277,8 @@ impl GatewayConfig {
             )?;
         }
         self.logging.validate_values("logging")?;
+        // The peer build's [http] table is its listener's to check.
+        #[cfg(not(feature = "peer"))]
         self.http.validate()?;
         self.identity_token.validate()?;
         let effective_targets = self.effective_targets()?;
@@ -593,6 +615,13 @@ impl GatewayConfig {
             &launch.use_templates,
         )?;
         let effective = effective_input.overlay(launch)?.into_effective(name)?;
+        #[cfg(feature = "peer")]
+        if self.targets.peers.contains_key(&effective.target) {
+            anyhow::bail!(
+                "launch {name:?} cannot target peer {:?}: a peer's own server defines its launches",
+                effective.target
+            );
+        }
         if modal {
             effective.validate_modal(name)?;
         } else if self.modal_targets().contains_key(&effective.target) {

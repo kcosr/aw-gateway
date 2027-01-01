@@ -2,6 +2,9 @@
 
 [AW Gateway](../README.md) · [Documentation](README.md)
 
+This page covers the standard build. The experimental peer build serves
+the [session API](guides/peer-builds.md#http-client-reference) instead.
+
 The optional HTTP listener serves container operations. Use JSON requests
 for discovery, lifecycle management and execution. Interactive terminals
 also use a WebSocket. Modal sessions and launches are local CLI only.

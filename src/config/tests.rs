@@ -116,6 +116,8 @@ name = "{image_slug}"
     );
 }
 
+// The peer build leaves [http] to its own listener.
+#[cfg(not(feature = "peer"))]
 #[test]
 fn http_config_defaults_to_disabled_loopback_none_auth() {
     let cfg: GatewayConfig = toml::from_str(
@@ -138,6 +140,8 @@ name = "{image_slug}"
     assert!(cfg.http.auth.token.is_none());
 }
 
+// The peer build leaves [http] to its own listener.
+#[cfg(not(feature = "peer"))]
 #[test]
 fn http_config_validates_bearer_token_rules() {
     let cfg: GatewayConfig = toml::from_str(
@@ -231,6 +235,8 @@ name = "{image_slug}"
     assert!(err.contains("single line"), "{err}");
 }
 
+// The peer build leaves [http] to its own listener.
+#[cfg(not(feature = "peer"))]
 #[test]
 fn http_config_rejects_empty_actions_forbidden_actions_and_alias_fields() {
     let empty_actions: GatewayConfig = toml::from_str(
@@ -320,6 +326,8 @@ name = "{image_slug}"
     assert!(err.to_string().contains("unknown field"), "{err}");
 }
 
+// The peer build leaves [http] to its own listener.
+#[cfg(not(feature = "peer"))]
 #[test]
 fn http_config_requires_bearer_auth_for_enabled_non_loopback_listen() {
     let cfg: GatewayConfig = toml::from_str(
@@ -370,6 +378,8 @@ name = "{image_slug}"
     cfg.validate().unwrap();
 }
 
+// The peer build leaves [http] to its own listener.
+#[cfg(not(feature = "peer"))]
 #[test]
 fn http_config_non_loopback_none_auth_is_allowed_when_disabled() {
     let cfg: GatewayConfig = toml::from_str(
@@ -393,6 +403,8 @@ name = "{image_slug}"
     cfg.validate().unwrap();
 }
 
+// The peer build leaves [http] to its own listener.
+#[cfg(not(feature = "peer"))]
 #[test]
 fn http_config_rejects_non_socket_listen() {
     let cfg: GatewayConfig = toml::from_str(
@@ -7433,4 +7445,245 @@ fn identity_token_helper_argv_validation_is_strict_and_optional() {
     assert!(!format!("{cfg:?}").contains("/usr/local/bin/identity-helper"));
     assert!(toml::from_str::<IdentityTokenConfig>("helper = 'command'").is_err());
     assert!(toml::from_str::<IdentityTokenConfig>("helper = ['helper']\nunknown = true").is_err());
+}
+
+/// A peer target is a strict client destination, and the peer build leaves `[http]` unread.
+#[cfg(feature = "peer")]
+mod peer_targets {
+    use super::*;
+    use std::path::PathBuf;
+
+    const FARM: &str = r#"[targets.farm]
+kind = "peer"
+endpoint = "https://build.example.test:9443"
+profile = "checks"
+token_file = "/run/secrets/farm"
+trust = "system"
+"#;
+
+    const LOCAL: &str =
+        "[targets.default]\nimage = \"ubuntu/dev\"\nmode = \"fixed\"\nname = \"{image_slug}\"\n";
+
+    fn load(text: &str) -> anyhow::Result<GatewayConfig> {
+        let cfg: GatewayConfig = toml::from_str(&format!("schema_version = \"1\"\n{text}"))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn refused(text: &str) -> String {
+        format!("{:#}", load(text).expect_err(text))
+    }
+
+    #[test]
+    fn a_client_needs_nothing_but_the_peers_it_reaches() {
+        let cfg = load(FARM).unwrap();
+        assert_eq!(
+            cfg.targets.peers["farm"],
+            PeerTarget {
+                endpoint: "https://build.example.test:9443".into(),
+                profile: "checks".into(),
+                token_file: PathBuf::from("/run/secrets/farm"),
+                trust: TlsClientTrustMode::System,
+                ca_file: None,
+            }
+        );
+        assert_eq!(cfg.default_target(), None);
+        assert!(cfg.effective_targets().unwrap().is_empty());
+        let written = toml::to_string(&cfg).unwrap();
+        assert!(
+            written.contains("kind = \"peer\"") && written.contains("profile = \"checks\""),
+            "{written}"
+        );
+
+        // Beside local targets, the implicit default stays a container.
+        let mixed = load(&format!("{LOCAL}{FARM}")).unwrap();
+        assert_eq!(mixed.default_target(), Some("default"));
+        assert_eq!(mixed.targets.peers.len(), 1);
+        assert!(mixed.effective_target("farm").is_err());
+        assert!(refused("").contains("at least one target is required"));
+    }
+
+    #[test]
+    fn accepts_verified_tls_private_roots_and_explicit_loopback_development() {
+        for (change, with) in [
+            (
+                "endpoint = \"https://build.example.test:9443\"",
+                "endpoint = \"https://build.example.test\"",
+            ),
+            (
+                "endpoint = \"https://build.example.test:9443\"",
+                "endpoint = \"https://192.0.2.10:9443\"",
+            ),
+            (
+                "endpoint = \"https://build.example.test:9443\"",
+                "endpoint = \"http://127.0.0.1:9443\"",
+            ),
+            (
+                "endpoint = \"https://build.example.test:9443\"",
+                "endpoint = \"http://[::1]:9443\"",
+            ),
+            (
+                "trust = \"system\"",
+                "trust = \"custom\"\nca_file = \"/etc/aw-gateway/farm-roots.pem\"",
+            ),
+            (
+                "trust = \"system\"",
+                "trust = \"system_plus_custom\"\nca_file = \"/etc/aw-gateway/farm-roots.pem\"",
+            ),
+        ] {
+            load(&FARM.replace(change, with)).unwrap_or_else(|error| panic!("{with}: {error:#}"));
+        }
+        let bypass = FARM
+            .replace("https://build.example.test:9443", "http://127.0.0.1:9443")
+            .replace("trust = \"system\"", "trust = \"insecure\"");
+        assert_eq!(
+            load(&bypass).unwrap().targets.peers["farm"].trust,
+            TlsClientTrustMode::Insecure
+        );
+        assert!(load(&bypass.replace("http://", "https://")).is_err());
+    }
+
+    #[test]
+    fn refuses_a_peer_that_is_malformed_inherits_or_is_referred_to() {
+        let endpoint = |value: &str| FARM.replace("https://build.example.test:9443", value);
+        for (text, expected) in [
+            (
+                endpoint("http://build.example.test:9443"),
+                "must use https unless the host is a loopback address",
+            ),
+            (
+                endpoint("http://localhost:9443"),
+                "must use https unless the host is a loopback address",
+            ),
+            (
+                endpoint("HTTPS://build.example.test"),
+                "must start with https://",
+            ),
+            (
+                endpoint("build.example.test:9443"),
+                "must start with https://",
+            ),
+            (
+                endpoint("https://build.example.test:9443/api/v2"),
+                "targets.farm.endpoint",
+            ),
+            (
+                endpoint("https://build.example.test/"),
+                "targets.farm.endpoint",
+            ),
+            (
+                endpoint("https://build.example.test?x=1"),
+                "targets.farm.endpoint",
+            ),
+            (
+                endpoint("https://user:key@build.example.test"),
+                "targets.farm.endpoint",
+            ),
+            (endpoint("https://build.example.test:0"), "malformed port"),
+            (
+                endpoint("https://build.example.test:99999"),
+                "malformed port",
+            ),
+            (endpoint("https://"), "targets.farm.endpoint"),
+            (endpoint("https://[::1"), "unclosed address"),
+            (
+                FARM.replace("trust = \"system\"", "trust = \"insecure\""),
+                "only for a loopback endpoint",
+            ),
+            (
+                FARM.replace("trust = \"system\"", "trust = \"custom\""),
+                "ca_file is required",
+            ),
+            (
+                FARM.replace(
+                    "trust = \"system\"",
+                    "trust = \"system\"\nca_file = \"/etc/roots.pem\"",
+                ),
+                "ca_file is only used with",
+            ),
+            (
+                FARM.replace(
+                    "trust = \"system\"",
+                    "trust = \"custom\"\nca_file = \"roots.pem\"",
+                ),
+                "targets.farm.ca_file",
+            ),
+            (
+                FARM.replace("trust = \"system\"", "trust = \"pinned\""),
+                "targets.farm",
+            ),
+            (
+                FARM.replace("/run/secrets/farm", "secrets/farm"),
+                "targets.farm.token_file",
+            ),
+            (
+                FARM.replace("/run/secrets/farm", "/run/secrets/../farm"),
+                "targets.farm.token_file",
+            ),
+            (
+                FARM.replace("/run/secrets/farm", "/run/secrets/"),
+                "targets.farm.token_file",
+            ),
+            (
+                FARM.replace("profile = \"checks\"", "profile = \"Checks\""),
+                "targets.farm.profile",
+            ),
+            (FARM.replace("profile = \"checks\"\n", ""), "targets.farm"),
+            (FARM.replace("trust = \"system\"\n", ""), "targets.farm"),
+            // Nothing is inherited, selected or overridden.
+            (format!("{FARM}mode = \"ephemeral\"\n"), "targets.farm"),
+            (format!("{FARM}use = [\"base\"]\n"), "targets.farm"),
+            (format!("{FARM}image = \"ubuntu/dev\"\n"), "targets.farm"),
+            (format!("{FARM}token = \"inline-key\"\n"), "targets.farm"),
+            (
+                FARM.replace("[targets.farm]", "[target_templates.farm]"),
+                "a peer is not a template",
+            ),
+            (
+                format!("default_target = \"farm\"\n{LOCAL}{FARM}"),
+                "default_target \"farm\" must be a container target",
+            ),
+            (
+                format!("default_target = \"farm\"\n{FARM}"),
+                "default_target \"farm\" must be a container target",
+            ),
+            (
+                format!("{LOCAL}{FARM}[launches.check]\ntarget = \"farm\"\ncommand = [\"make\"]\n"),
+                "cannot target peer \"farm\"",
+            ),
+            (
+                FARM.replace("kind = \"peer\"", "kind = \"remote\""),
+                "kind must be container, modal or peer",
+            ),
+        ] {
+            let error = refused(&text);
+            assert!(error.contains(expected), "{expected}: {error}");
+            assert!(!error.contains("inline-key"), "{error}");
+        }
+    }
+
+    #[test]
+    fn leaves_the_http_table_to_the_listener_and_never_prints_it() {
+        assert!(load(FARM).unwrap().http.table().is_none());
+        // The previous contract's table, and one that is wrong for every contract.
+        for table in [
+            "[http]\nenabled = true\nlisten = \"0.0.0.0:8080\"\nenabled_actions = []\n[http.auth]\ntype = \"none\"\ntoken = \"old-bearer-value\"\n",
+            "[http]\nlisten = 7\nmax_sessions = \"many\"\n[http.callers.ci]\ntoken_hashes = [\"old-bearer-value\"]\n",
+            "http = \"old-bearer-value\"\n",
+        ] {
+            let cfg = load(&format!("{table}{FARM}"))
+                .unwrap_or_else(|error| panic!("{table}: {error:#}"));
+            assert!(
+                cfg.http
+                    .table()
+                    .is_some_and(|value| value.to_string().contains("old-bearer-value")),
+                "{table}"
+            );
+            let shown = format!("{cfg:?}{}", toml::to_string(&cfg).unwrap());
+            assert!(
+                shown.contains("<redacted>") && !shown.contains("old-bearer-value"),
+                "{shown}"
+            );
+        }
+    }
 }

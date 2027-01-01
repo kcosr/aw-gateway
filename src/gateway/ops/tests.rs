@@ -432,6 +432,8 @@ fn constructs_targets_request_without_rendering_flags() {
 fn constructs_status_and_status_all_requests_without_json() {
     assert_eq!(
         GatewayOperation::from_status_args(StatusArg {
+            #[cfg(feature = "peer")]
+            operation_id: None,
             target: Some("dev".into()),
             all: false,
             json: true,
@@ -444,6 +446,8 @@ fn constructs_status_and_status_all_requests_without_json() {
     );
     assert_eq!(
         GatewayOperation::from_status_args(StatusArg {
+            #[cfg(feature = "peer")]
+            operation_id: None,
             target: None,
             all: true,
             json: true,
@@ -456,6 +460,12 @@ fn constructs_status_and_status_all_requests_without_json() {
 #[test]
 fn constructs_run_request() {
     let operation = GatewayOperation::from_run_args(RunArgs {
+        #[cfg(feature = "peer")]
+        operation_id: None,
+        #[cfg(feature = "peer")]
+        detach: false,
+        #[cfg(feature = "peer")]
+        json: false,
         target: Some("dev".into()),
         session_id: Some("abc123".into()),
         cwd: Some("/work".into()),
@@ -544,6 +554,12 @@ fn constructs_operation_requests_from_ssh_actions() {
             command: vec!["cargo".into(), "test".into()],
         }),
         GatewayOperation::from_run_args(RunArgs {
+            #[cfg(feature = "peer")]
+            operation_id: None,
+            #[cfg(feature = "peer")]
+            detach: false,
+            #[cfg(feature = "peer")]
+            json: false,
             target: Some("dev".into()),
             session_id: Some("abc123".into()),
             cwd: Some("/work".into()),
@@ -575,6 +591,8 @@ fn constructs_operation_requests_from_ssh_actions() {
             all: false,
         }),
         GatewayOperation::from_status_args(StatusArg {
+            #[cfg(feature = "peer")]
+            operation_id: None,
             target: Some("dev".into()),
             all: false,
             json: false,
@@ -588,6 +606,8 @@ fn constructs_operation_requests_from_ssh_actions() {
             all: true,
         }),
         GatewayOperation::from_status_args(StatusArg {
+            #[cfg(feature = "peer")]
+            operation_id: None,
             target: None,
             all: true,
             json: false,

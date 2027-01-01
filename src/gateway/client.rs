@@ -47,6 +47,10 @@ pub(super) fn resolve_target_selection(
     let selection = selection
         .or_else(|| cfg.default_target())
         .context("no default target; specify a target")?;
+    #[cfg(feature = "peer")]
+    if cfg.targets.peers.contains_key(selection) {
+        anyhow::bail!("peer targets require an explicit supported CLI command");
+    }
     if cfg.modal_targets().contains_key(selection) {
         anyhow::bail!("target requires an explicit, supported local CLI operation");
     }
