@@ -583,7 +583,13 @@ AO/DvB/7oIMC69ucOPE2jDYXNWN2gqBL7qmZV+nBCDoP
 
     #[tokio::test]
     async fn https_verified_round_trip_rejects_untrusted_and_no_redirects() {
-        let dir = tempfile::tempdir().unwrap();
+        // Access Runtime checks every CA path component, including the
+        // parent of this directory. A shared /tmp is deliberately untrusted.
+        let home = std::env::var_os("HOME").expect("HOME is set");
+        let dir = tempfile::Builder::new()
+            .prefix(".aw-gateway-peer-tls-test-")
+            .tempdir_in(home)
+            .unwrap();
         #[cfg(unix)]
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let root = dir.path().canonicalize().unwrap();
