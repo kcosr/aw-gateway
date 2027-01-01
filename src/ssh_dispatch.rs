@@ -160,6 +160,12 @@ fn parse_native(
         "connect" if action_enabled(cfg, "connect") => {
             GatewayAction::Connect(parse_target_session_action("connect", words)?)
         }
+        "up" if words[1..]
+            .iter()
+            .any(|arg| arg == "--var" || arg.starts_with("--var=")) =>
+        {
+            anyhow::bail!("SSH up does not accept --var. Select target resources on local up.")
+        }
         "up" if action_enabled(cfg, "up") => {
             GatewayAction::Up(parse_target_session_action("up", words)?)
         }

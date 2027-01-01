@@ -4,8 +4,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::net::TcpStream;
 
 const ALICE: &str = "credential-canary-alice";
 const BOB: &str = "credential-canary-bob";
@@ -22,19 +21,6 @@ fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// A free port below the ephemeral range, so that no outgoing connection can
-/// take it while the server restarts.
-fn free_port() -> u16 {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    (0..12_000)
-        .map(|_| {
-            let offset = std::process::id().wrapping_mul(37) + NEXT.fetch_add(1, Ordering::Relaxed);
-            20_000 + (offset % 12_000) as u16
-        })
-        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
-        .expect("no free port")
 }
 
 /// One listener, its offline provider and two callers with one session each.

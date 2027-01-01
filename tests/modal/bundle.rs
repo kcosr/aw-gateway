@@ -7,7 +7,10 @@ fn bundled_helper_uses_real_executable_and_fails_closed_on_invalid_paths() {
     let prefix = f.path("moved package");
     let gateway = prefix.join("bin/aw-gateway");
     fs::create_dir_all(gateway.parent().unwrap()).unwrap();
-    fs::copy(assert_cmd::cargo::cargo_bin!("aw-gateway"), &gateway).unwrap();
+    test_support::write_executable_fixture(
+        &gateway,
+        fs::read(assert_cmd::cargo::cargo_bin!("aw-gateway")).unwrap(),
+    );
     let alias = f.path("gateway-link");
     symlink(&gateway, &alias).unwrap();
     let up = || {
@@ -79,11 +82,11 @@ async fn replacing_gateway_before_first_http_up_keeps_mixed_config_usable() {
     let gateway = f.path("bin/aw-gateway");
     fs::create_dir(f.path("bin")).unwrap();
     fs::create_dir(f.path("guest")).unwrap();
-    fs::copy(assert_cmd::cargo::cargo_bin!("aw-gateway"), &gateway).unwrap();
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    test_support::write_executable_fixture(
+        &gateway,
+        fs::read(assert_cmd::cargo::cargo_bin!("aw-gateway")).unwrap(),
+    );
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     f.change(
         "[modal]",
         &format!(
