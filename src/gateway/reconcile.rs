@@ -498,7 +498,7 @@ impl Runtime {
     ) -> anyhow::Result<()> {
         if let Some(outcome) = outcome {
             if self.should_cleanup_workspace(outcome) {
-                self.remove_idle_workspace().await?;
+                self.remove_idle_workspace(Some(&record.creation)).await?;
             }
         } else if self.target.workspace.cleanup == WorkspaceCleanup::Always {
             // Recovery has no exclusive proof for deleting host workspace data.

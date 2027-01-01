@@ -290,21 +290,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owner_eof_exits_the_agent() {
+    async fn owner_loss_or_dirty_handback_exits_the_agent() {
         // Run the PID 1 exit path only inside an isolated test binary.
-        const CHILD: &str = "AW_GATEWAY_OWNER_EOF_TEST";
-        if std::env::var_os(CHILD).is_none() {
-            let result = crate::process_security::child_command(
-                std::env::current_exe().unwrap().to_str().unwrap(),
-                0,
-            )
-            .args(["--exact", std::thread::current().name().unwrap()])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-            assert_eq!(result.status.code(), Some(1), "{result:?}");
+        const CHILD: &str = "AW_GATEWAY_OWNER_EXIT_TEST";
+        let Ok(case) = std::env::var(CHILD) else {
+            for case in ["eof", "worker", "terminal"] {
+                let result = crate::process_security::child_command(
+                    std::env::current_exe().unwrap().to_str().unwrap(),
+                    0,
+                )
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, case)
+                .output()
+                .unwrap();
+                assert_eq!(result.status.code(), Some(1), "{case}: {result:?}");
+            }
             return;
-        }
+        };
         let state = Arc::new(AgentState::new(
             "/tmp".into(),
             None,
@@ -317,14 +319,23 @@ mod tests {
             uid: 1000,
             gid: 1000,
         });
+        let _active = match case.as_str() {
+            "worker" => Some(owner.pipes.try_acquire().unwrap()),
+            "terminal" => Some(owner.terminals.try_acquire().unwrap()),
+            "eof" => None,
+            _ => panic!("unknown test case"),
+        };
         let (mut client, server) = UnixStream::pair().unwrap();
         let serving = owner.serve(server, json!(1), ControlRequest::Own(profiles()), &state);
         let lost = async move {
             while client.read_u8().await.unwrap() != b'\n' {}
-            drop(client);
+            if case != "eof" {
+                client.write_u8(1).await.unwrap();
+                assert!(client.read_u8().await.is_err(), "unexpected clean handback");
+            }
         };
         let _ = tokio::join!(serving, lost);
-        panic!("agent accepted EOF as an explicit release");
+        panic!("agent survived owner loss or dirty handback");
     }
 
     #[tokio::test]
@@ -386,6 +397,7 @@ mod tests {
                     .is_err()
             );
             host.write_u8(1).await.unwrap();
+            assert_eq!(host.read_u8().await.unwrap(), 1);
         };
         let (result, ()) = tokio::join!(serving, control);
         result.unwrap();

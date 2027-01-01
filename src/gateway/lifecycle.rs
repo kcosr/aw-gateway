@@ -152,7 +152,7 @@ impl FailedStartCleanup {
             // Rollback is complete. Release only this attempt's marker and
             // shared lock before checking whether the workspace is idle.
             session.release_workspace();
-            if let Err(err) = runtime.remove_idle_workspace().await {
+            if let Err(err) = runtime.remove_idle_workspace(None).await {
                 tracing::warn!(error = %err, "could not remove workspace after failed startup");
             }
         }

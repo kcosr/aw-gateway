@@ -136,7 +136,16 @@ cancellation or disconnection of that worker ends the guest. Closing a
 terminal ends that terminal session. Programs that create a separate
 session can survive until container removal.
 
-A workspace is exclusive across session IDs. Gateway records the creation
+A workspace is exclusive across session IDs. Use one Gateway state directory
+and one local Podman store for all targets that can share a workspace.
+Gateway checks other Gateway containers in that store before granting
+ownership, including containers that are still stopping. Stop any ordinary
+guest using the same directory first. While the reservation is active or
+pending recovery, a different target cannot start on that path or delete
+its files with `remove`. Gateway cannot detect independent bind mounts or
+other stores.
+
+Gateway records the creation
 before asking Podman to create the container and saves the full container
 ID before starting it. After a crash, the workspace stays reserved until
 cleanup of that creation is confirmed.

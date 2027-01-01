@@ -53,23 +53,23 @@ impl Runtime {
 
     // Separate containers can render the same workspace. Serialize automatic
     // deletion with all users of that path, even if the guest erases markers.
-    fn workspace_lock_path(&self) -> PathBuf {
-        let path: PathBuf = self.paths.workspace.components().collect();
+    fn workspace_lock_path(&self) -> anyhow::Result<PathBuf> {
+        let path = crate::paths::physical(&self.paths.workspace)?;
         let key = Sha256::digest(path.as_os_str().as_encoded_bytes());
-        self.lifecycle_lock_path()
-            .with_file_name(format!("{key:x}.workspace"))
+        Ok(self
+            .lifecycle_lock_path()
+            .with_file_name(format!("{key:x}.workspace")))
     }
 
-    #[cfg(feature = "peer")]
     pub(super) fn hold_workspace(&self) -> anyhow::Result<FileLock> {
-        hold_workspace_lock(&self.workspace_lock_path(), false)
+        hold_workspace_lock(&self.workspace_lock_path()?, false)
     }
 
     // The exclusive marker holds this inode until teardown. Process death
     // releases the OS lock, so also remember the existing recovery record.
     // Recovery deletes that record only when the previous owner is settled.
     pub(super) fn bind_owner_workspace(&self, creation: &str) -> anyhow::Result<()> {
-        let path = self.workspace_lock_path();
+        let path = self.workspace_lock_path()?;
         let record = self.record_path(creation);
         let scope = record
             .parent()
@@ -79,8 +79,17 @@ impl Runtime {
         bind_workspace(&path, scope, creation)
     }
 
-    pub(super) fn try_workspace_cleanup_lock(&self) -> anyhow::Result<Option<FileLock>> {
-        try_existing_lock(&self.workspace_lock_path())
+    pub(super) fn try_workspace_cleanup_lock(
+        &self,
+        retiring: Option<&str>,
+    ) -> anyhow::Result<Option<FileLock>> {
+        let path = self.workspace_lock_path()?;
+        let lock = try_existing_lock(&path)?;
+        if let Some(held) = &lock {
+            let current = retiring.map(|id| self.record_path(id));
+            check_owner_reservation(&held.file, &path, current.as_deref())?;
+        }
+        Ok(lock)
     }
 
     pub(super) fn has_live_markers(&self) -> anyhow::Result<bool> {
@@ -110,7 +119,7 @@ impl Runtime {
         kind: &str,
         launch: Option<&str>,
     ) -> anyhow::Result<SessionGuard> {
-        write_session_marker(self.session_marker_spec(kind, launch))
+        write_session_marker(self.session_marker_spec(kind, launch)?)
     }
 
     pub(super) async fn create_session_marker_async(
@@ -121,22 +130,26 @@ impl Runtime {
         let launch = launch_marker
             .then_some(self.identity.launch_name.as_deref())
             .flatten();
-        let spec = self.session_marker_spec(kind, launch);
+        let spec = self.session_marker_spec(kind, launch)?;
         tokio::task::spawn_blocking(move || write_session_marker(spec))
             .await
             .context("join session marker creation task")?
     }
 
-    fn session_marker_spec(&self, kind: &str, launch: Option<&str>) -> SessionMarkerSpec {
-        SessionMarkerSpec {
+    fn session_marker_spec(
+        &self,
+        kind: &str,
+        launch: Option<&str>,
+    ) -> anyhow::Result<SessionMarkerSpec> {
+        Ok(SessionMarkerSpec {
             dir: self.session_marker_dir(),
-            workspace_lock: self.workspace_lock_path(),
+            workspace_lock: self.workspace_lock_path()?,
             kind: kind.to_string(),
             container: self.identity.container_name.clone(),
             target: self.identity.target_name.clone(),
             launch: launch.map(str::to_string),
             context: self.context.as_map().clone(),
-        }
+        })
     }
 
     #[cfg(test)]
@@ -295,6 +308,19 @@ fn hold_workspace_lock(path: &Path, exclusive: bool) -> anyhow::Result<FileLock>
         file.try_lock_shared()
     }
     .context("workspace is already in use")?;
+    check_owner_reservation(&file, path, None)?;
+    Ok(FileLock {
+        file,
+        lock_path: path.to_owned(),
+    })
+}
+
+// While finishing a tracked session, only its own record may still be live.
+fn check_owner_reservation(
+    file: &File,
+    path: &Path,
+    retiring: Option<&Path>,
+) -> anyhow::Result<()> {
     let len = file.metadata()?.len();
     if len != 0 {
         anyhow::ensure!(len == 128, "incomplete owner reservation");
@@ -314,14 +340,11 @@ fn hold_workspace_lock(path: &Path, exclusive: bool) -> anyhow::Result<FileLock>
             .join(scope)
             .join(format!("{id}.json"));
         anyhow::ensure!(
-            !recovery.try_exists()?,
+            retiring == Some(recovery.as_path()) || !recovery.try_exists()?,
             "previous workspace owner still needs cleanup"
         );
     }
-    Ok(FileLock {
-        file,
-        lock_path: path.to_owned(),
-    })
+    Ok(())
 }
 
 fn hold_session_lock(path: &Path) -> anyhow::Result<FileLock> {

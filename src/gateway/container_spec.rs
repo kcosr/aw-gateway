@@ -131,6 +131,26 @@ impl Runtime {
         }
     }
 
+    pub(super) async fn ensure_workspace_unmounted(&self) -> anyhow::Result<()> {
+        let workspace = crate::paths::physical(&self.paths.workspace)?;
+        for container in self.container_runtime.potential_workspace_mounts().await? {
+            if let Some(other) = container.labels.get(WORKSPACE_SOURCE_LABEL) {
+                let mounted =
+                    crate::paths::physical(std::path::Path::new(other)).with_context(|| {
+                        format!(
+                            "resolve workspace for running container {:?}",
+                            container.name
+                        )
+                    })?;
+                anyhow::ensure!(
+                    mounted != workspace,
+                    "workspace is already mounted by a running Gateway container"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn workspace_layout_labels(&self) -> BTreeMap<String, String> {
         BTreeMap::from([
             (

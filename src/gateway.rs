@@ -1753,6 +1753,7 @@ impl Runtime {
     async fn ensure_ready(&self) -> anyhow::Result<ReadyStatus> {
         self.require_ordinary_target()?;
         let _lock = self.acquire_lifecycle_lock().await?;
+        let _workspace = self.hold_workspace()?;
         let admission = self.admit_container().await?;
         self.ensure_ready_locked(None, None, admission).await
     }
@@ -1795,6 +1796,11 @@ impl Runtime {
         let mut session = self
             .create_session_marker_async(kind, launch_marker)
             .await?;
+        if self.target.owner_profiles.is_some() {
+            // The exclusive lock prevents a new mount while we check for an
+            // idle guest left running by an earlier up, run or login.
+            self.ensure_workspace_unmounted().await?;
+        }
         let ready = self
             .ensure_ready_locked(cancel, Some(&mut session), admission)
             .await;

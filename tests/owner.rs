@@ -193,6 +193,20 @@ fn ordinary_access_is_refused_before_runtime_execution() {
             .failure()
             .stderr(contains("exclusive owner target"));
     }
+    command(
+        &dir,
+        &[
+            "cp",
+            "--session-id",
+            "abc123",
+            "sandbox:/work/input",
+            "copy",
+        ],
+    )
+    .current_dir(dir.path())
+    .assert()
+    .failure()
+    .stderr(contains("exclusive owner target"));
     assert!(!dir.path().join("unexpected").exists());
 }
 

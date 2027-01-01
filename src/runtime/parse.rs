@@ -316,6 +316,21 @@ pub(super) fn parse_apple_container_inspect(
 }
 
 pub fn parse_managed_containers(stdout: &[u8]) -> anyhow::Result<Vec<ManagedContainer>> {
+    managed_containers_matching(stdout, |_| true)
+}
+
+// A stopping or paused container can still have the workspace mounted.
+// Treat unknown states conservatively as well.
+pub(super) fn parse_possible_mounts(stdout: &[u8]) -> anyhow::Result<Vec<ManagedContainer>> {
+    managed_containers_matching(stdout, |c| {
+        !matches!(c.state.as_str(), "created" | "exited" | "stopped")
+    })
+}
+
+fn managed_containers_matching(
+    stdout: &[u8],
+    keep: impl Fn(&ManagedContainerRaw) -> bool,
+) -> anyhow::Result<Vec<ManagedContainer>> {
     let text = String::from_utf8_lossy(stdout);
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -332,6 +347,7 @@ pub fn parse_managed_containers(stdout: &[u8]) -> anyhow::Result<Vec<ManagedCont
     };
     Ok(raw
         .into_iter()
+        .filter(keep)
         .filter_map(ManagedContainer::from_raw)
         .filter(is_aw_gateway_managed_container)
         .collect())

@@ -525,7 +525,7 @@ async fn remove_workspace(runtime: &Runtime, pin: &Pin) -> Result<()> {
     // Probe the private locks. The guest could have forged or erased markers.
     drop((runtime.hold_session()?, runtime.hold_workspace()?));
     ensure!(!runtime.sessions_busy()?, "peer session is still in use");
-    let Some(_exclusive) = runtime.try_workspace_cleanup_lock()? else {
+    let Some(_exclusive) = runtime.try_workspace_cleanup_lock(None)? else {
         bail!("peer workspace is still in use");
     };
     runtime.remove_session_workspace().await?;

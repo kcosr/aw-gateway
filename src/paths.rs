@@ -2,6 +2,32 @@ use crate::unix_account::passwd_by_uid;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
+// Some workspace and controller directories will not exist yet. Resolve
+// existing aliases but never treat a dangling symlink or EACCES as absence.
+pub(crate) fn physical(path: &Path) -> anyhow::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    for prefix in absolute.ancestors() {
+        match std::fs::symlink_metadata(prefix) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+        let suffix = absolute.strip_prefix(prefix)?;
+        anyhow::ensure!(
+            suffix
+                .components()
+                .all(|p| matches!(p, std::path::Component::Normal(_))),
+            "unresolved parent in guest mount path"
+        );
+        let mut resolved = prefix.canonicalize()?;
+        if !suffix.as_os_str().is_empty() {
+            resolved.push(suffix);
+        }
+        return Ok(resolved);
+    }
+    anyhow::bail!("cannot resolve guest mount")
+}
+
 pub const DEFAULT_AGENT_STATE_DIR: &str = "/tmp/aw-gateway/container";
 pub const SYSTEM_GATEWAY_CONFIG_PATH: &str = "/etc/aw-gateway/gateway.toml";
 const USER_GATEWAY_CONFIG_FILE: &str = "gateway.toml";

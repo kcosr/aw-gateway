@@ -1162,7 +1162,10 @@ async fn explicit_remove_workspace_cleanup_deletes_success_workspace_with_active
     );
     let _session = runtime.create_session_marker("test").unwrap();
 
-    runtime.apply_explicit_remove_workspace_cleanup().await;
+    runtime
+        .apply_explicit_remove_workspace_cleanup()
+        .await
+        .unwrap();
 
     assert!(!workspace.exists());
 }
@@ -1187,7 +1190,10 @@ async fn explicit_remove_workspace_cleanup_preserves_workspace_when_cleanup_is_n
         session_id,
     );
 
-    runtime.apply_explicit_remove_workspace_cleanup().await;
+    runtime
+        .apply_explicit_remove_workspace_cleanup()
+        .await
+        .unwrap();
 
     assert!(workspace.exists());
 }
@@ -1215,7 +1221,10 @@ async fn explicit_remove_workspace_cleanup_skips_when_session_id_is_absent() {
     // ephemeral targets before operation dispatch.
     runtime.identity.session_id = None;
 
-    runtime.apply_explicit_remove_workspace_cleanup().await;
+    runtime
+        .apply_explicit_remove_workspace_cleanup()
+        .await
+        .unwrap();
 
     assert!(workspace.exists());
 }

@@ -2,29 +2,10 @@
 //! rendered paths (including dynamic workspace and control paths) again
 //! when a mixed profile prepares the mounts for a local container.
 use crate::config::GatewayConfig;
-use crate::paths::{self, UserContext};
+use crate::paths::{self, UserContext, physical};
 use crate::template::{self, Vars};
 use anyhow::{Context, Result, ensure};
-use std::path::{Component, Path, PathBuf};
-
-// Some workspace and controller directories will not exist yet. Resolve
-// existing aliases but never treat a dangling symlink or EACCES as absence.
-fn physical(path: &Path) -> Result<PathBuf> {
-    let absolute = std::path::absolute(path)?;
-    for prefix in absolute.ancestors() {
-        if super::files::exists(prefix)? {
-            let suffix = absolute.strip_prefix(prefix)?;
-            ensure!(
-                suffix
-                    .components()
-                    .all(|p| matches!(p, Component::Normal(_))),
-                "unresolved parent in guest mount path"
-            );
-            return Ok(prefix.canonicalize()?.join(suffix));
-        }
-    }
-    anyhow::bail!("cannot resolve guest mount")
-}
+use std::path::Path;
 
 pub(in crate::gateway) fn check_mount(
     user: &UserContext,

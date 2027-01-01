@@ -46,7 +46,7 @@ impl Runtime {
                 return;
             }
         };
-        if let Err(err) = self.remove_idle_workspace().await {
+        if let Err(err) = self.remove_idle_workspace(None).await {
             tracing::warn!(
                 target = %self.identity.target_name,
                 workspace = %self.paths.workspace.display(),
@@ -58,8 +58,8 @@ impl Runtime {
 
     /// Automatic cleanup must keep the exclusive workspace lock through
     /// removal. A different context can hold a different lifecycle lock.
-    pub(super) async fn remove_idle_workspace(&self) -> anyhow::Result<()> {
-        let Some(_exclusive) = self.try_workspace_cleanup_lock()? else {
+    pub(super) async fn remove_idle_workspace(&self, retiring: Option<&str>) -> anyhow::Result<()> {
+        let Some(_exclusive) = self.try_workspace_cleanup_lock(retiring)? else {
             tracing::warn!(workspace = %self.paths.workspace.display(), "workspace still in use");
             return Ok(());
         };
@@ -83,14 +83,15 @@ impl Runtime {
     /// Caller must already hold this runtime's lifecycle lock. Explicit remove
     /// intentionally bypasses the active-session marker check used by
     /// post-session cleanup because the operator asked to remove this concrete
-    /// session footprint.
-    pub(super) async fn apply_explicit_remove_workspace_cleanup(&self) {
-        if self.target.workspace.cleanup == WorkspaceCleanup::Never {
-            return;
+    /// session footprint. It still needs to exclude an active or recovering
+    /// owner of the same directory, even when this container never existed.
+    pub(super) async fn apply_explicit_remove_workspace_cleanup(&self) -> anyhow::Result<()> {
+        if self.target.workspace.cleanup == WorkspaceCleanup::Never
+            || self.identity.session_id.is_none()
+        {
+            return Ok(());
         }
-        if self.identity.session_id.is_none() {
-            return;
-        }
+        let _workspace = self.hold_workspace()?;
         if let Err(err) = self.remove_session_workspace().await {
             tracing::warn!(
                 target = %self.identity.target_name,
@@ -101,6 +102,7 @@ impl Runtime {
         } else {
             self.cleanup_published_ssh_port_state();
         }
+        Ok(())
     }
 
     /// Caller must already hold this runtime's lifecycle lock. For an absent

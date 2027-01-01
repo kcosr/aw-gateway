@@ -549,7 +549,7 @@ async fn operation_remove(
         runtime.cleanup_published_ssh_port_state();
         runtime.cleanup_control_socket_dir();
         if runtime.should_cleanup_absent_container_workspace() {
-            runtime.apply_explicit_remove_workspace_cleanup().await;
+            runtime.apply_explicit_remove_workspace_cleanup().await?;
         }
         return Ok(RemoveResult {
             container: runtime.identity.container_name,
@@ -586,10 +586,10 @@ async fn operation_remove(
         runtime.cleanup_control_socket_dir();
     }
     runtime.cleanup_published_ssh_port_state();
-    runtime.apply_explicit_remove_workspace_cleanup().await;
     if let Some(id) = runtime.creation_id(&inspect) {
         runtime.discard_recovery(id);
     }
+    runtime.apply_explicit_remove_workspace_cleanup().await?;
     Ok(RemoveResult {
         container: runtime.identity.container_name,
         removed: true,
