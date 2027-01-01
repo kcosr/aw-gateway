@@ -3,7 +3,7 @@
 [AW Gateway](../../README.md) · [Documentation](../README.md)
 
 Use one [Modal Sandbox](https://modal.com/docs/guide/sandboxes) as a
-scratch disk and build machine for a job. Only `up` can provision it.
+scratch disk and build machine for a job. Use `up` to provision a build VM.
 Commands run in the foreground with separate binary stdin, stdout and
 stderr. A successful build or an ordinary nonzero exit leaves the VM
 available for edits. `stop` and `remove` both terminate it and discard all
@@ -204,6 +204,38 @@ CPU at its limit and terminate a VM that exceeds its memory limit.
 Lowering a request menu alone leaves existing limits intact.
 Placement and account restrictions still apply. Set a provider spending
 limit separately.
+
+## Run a live worker
+
+A controller can open successive worker pipes on one offline VM. Each pipe
+runs a new process. Files are shared between workers until termination,
+when the entire disk is discarded. Modal compute can incur charges while
+the controller waits for the next worker. Keep the VM lifetime and idle
+timeout short.
+
+Use the `workers` target in the [sample config](../../aw-gateway.modal.sample.toml)
+after setting the image and controller details. The trusted Linux image
+must have `/usr/bin/python3`, `/bin/cat` and a writable `/work`. Gateway
+runs a small supervisor with Python's standard library. The image's
+execution user runs the worker. Use an image suitable for that identity.
+
+Use `config validate` and `targets --json` first. The controller starts
+`aw-gateway owner workers --session-id ID` with a fresh ID and piped
+stdin and stdout. This uses the target's resource defaults. The
+[owner protocol](../owner.md#modal-worker-sessions) describes the local
+socket, handback and failure handling. Send worker data over the pipe.
+Arguments and static environment values are sent to the provider as
+command metadata. Keep credentials out of them.
+
+The target is unavailable to `up`, `run`, `cp`, launches and peer exports.
+To transfer build inputs with `cp`, use a separate build target.
+`status`, `stop`, `remove` and `reconcile` remain available. If the owner
+process dies, run `reconcile` under the same account, config path and
+context. Recovery terminates the VM and never replays the worker.
+Check for `status = "terminated"` with `cleanup_pending = false`. Until
+confirmed, the VM can keep billing and counts against the quota. Drain
+all owners before rolling back. Older versions reject active records
+that contain the owner identity.
 
 ## Set clocks and capacity
 

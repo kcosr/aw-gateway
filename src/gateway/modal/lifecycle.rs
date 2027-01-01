@@ -54,6 +54,10 @@ impl Session<'_> {
             Action::Up { generated, .. } => (true, *generated),
             _ => (false, false),
         };
+        // Only the owner command may create or use an owner's guest.
+        if self.target.is_some_and(|t| t.owner_profiles.is_some()) {
+            return Err(refused("owner_session"));
+        }
         if !up {
             let meta = self
                 .store
@@ -62,8 +66,10 @@ impl Session<'_> {
             if meta.receipt(&self.id)?.is_some() {
                 return Err(refused("session_ended"));
             }
-            if meta.get(&self.id)?.is_none() {
-                return Err(refused("untracked"));
+            let record = meta.get(&self.id)?.ok_or_else(|| refused("untracked"))?;
+            // A live owner holds the operation lock. Waiting would not help.
+            if record.owner.is_some() {
+                return Err(refused("owner_session"));
             }
         }
         let operation = self.store.try_operation(&self.id, up)?.ok_or_else(|| {
@@ -90,6 +96,9 @@ impl Session<'_> {
         if let Some(record) = &existing {
             if generated {
                 return Err(refused("session_collision"));
+            }
+            if record.owner.is_some() {
+                return Err(refused("owner_session"));
             }
             self.check_authority(record)?;
             if stopping(record) {
@@ -462,14 +471,31 @@ impl Session<'_> {
         match result {
             Ok(exit) => {
                 self.require_current(record)?;
+                // An owner reuses its guest only after a clean worker. Keep
+                // any other result in Executing, which can only be stopped.
+                let failure = match record.owner {
+                    Some(_) if exit.exit_code != 0 => Some("worker_failed"),
+                    Some(_) if !exit.stdin_eof => Some("input_incomplete"),
+                    _ => None,
+                };
                 self.change(record, |r| {
                     let command = r.command.as_mut().unwrap();
-                    command.delivery = Delivery::Complete;
+                    command.delivery = if failure.is_some() && !exit.stdin_eof {
+                        Delivery::InputIncomplete
+                    } else {
+                        Delivery::Complete
+                    };
                     command.exit_code = Some(exit.exit_code);
-                    r.phase = Phase::Ready;
+                    match failure {
+                        Some(reason) => r.reason = Some(reason.into()),
+                        None => r.phase = Phase::Ready,
+                    }
                 })?;
                 tracing::debug!(operation = %self.operation_id, stdin_eof = exit.stdin_eof, "Modal guest completed");
-                Ok(exit.exit_code)
+                match failure {
+                    Some(reason) => Err(refused(reason)),
+                    None => Ok(exit.exit_code),
+                }
             }
             Err(error) => {
                 let reason = category(&error);
@@ -482,7 +508,9 @@ impl Session<'_> {
                 {
                     self.change(record, |r| {
                         r.command.as_mut().unwrap().delivery = Delivery::Rejected;
-                        r.phase = Phase::Ready;
+                        if r.owner.is_none() {
+                            r.phase = Phase::Ready;
+                        }
                         r.reason = Some(reason.into());
                     })?;
                     if let Ok(state) = self.observe(record, false).await {
@@ -498,7 +526,9 @@ impl Session<'_> {
                         };
                         if let Some(code) = bridge::observed_exit(&error) {
                             command.exit_code = Some(code);
-                            r.phase = Phase::Ready;
+                            if r.owner.is_none() {
+                                r.phase = Phase::Ready;
+                            }
                         }
                         r.reason = Some(reason.into());
                     });

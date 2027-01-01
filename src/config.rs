@@ -370,7 +370,11 @@ impl GatewayConfig {
             anyhow::ensure!(
                 !targets
                     .get(&launch.target)
-                    .is_some_and(|t| t.owner_profiles.is_some()),
+                    .is_some_and(|t| t.owner_profiles.is_some())
+                    && !self
+                        .modal_targets()
+                        .get(&launch.target)
+                        .is_some_and(|t| t.owner_profiles.is_some()),
                 "launch {name:?} cannot use an exclusive owner target"
             );
         }

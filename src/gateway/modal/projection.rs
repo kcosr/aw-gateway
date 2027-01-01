@@ -54,6 +54,11 @@ fn deadline(command: &store::Command) -> Option<String> {
         .ok()
 }
 
+/// An owner's guest needs cleanup as soon as its owner is gone.
+pub(super) fn cleanup_pending(record: &Record, locked: bool) -> bool {
+    stopping(record) || (record.owner.is_some() && !locked)
+}
+
 fn active(record: &Record, observed: Option<&State>, locked: bool, failure: Option<&str>) -> Value {
     let mut value = base(&record.identity);
     let status = observed.map_or_else(
@@ -87,7 +92,7 @@ fn active(record: &Record, observed: Option<&State>, locked: bool, failure: Opti
     } else {
         "unknown"
     };
-    let pending = record.phase == Phase::Executing && exit.is_none();
+    let pending = record.phase == Phase::Executing && exit.is_none() && command_state != "rejected";
     let can_retry = matches!(failure, None | Some("busy") | Some("startup_incomplete"))
         || (record.phase == Phase::Creating
             && record.reason.is_none()
@@ -116,6 +121,9 @@ fn active(record: &Record, observed: Option<&State>, locked: bool, failure: Opti
         } else {
             "reconcile"
         }
+    } else if record.owner.is_some() {
+        // No other caller may use this guest, and nothing can resume it.
+        if locked { "wait" } else { "stop" }
     } else if dispatch_unknown
         || matches!(poll, "missing" | "unknown")
         || matches!(failure, Some("insufficient_time" | "command_unknown"))
@@ -149,7 +157,7 @@ fn active(record: &Record, observed: Option<&State>, locked: bool, failure: Opti
             .and_then(|c| c.launch.as_deref())
             .filter(|_| pending)
     );
-    value["cleanup_pending"] = stopping(record).into();
+    value["cleanup_pending"] = cleanup_pending(record, locked).into();
     value["max_lifetime_seconds"] = record.max_lifetime_seconds.into();
     value["idle_timeout_seconds"] = record.idle_timeout_seconds.into();
     value["resources"] = record.resources.public();
@@ -252,6 +260,9 @@ impl Session<'_> {
             .is_some_and(|s| s.state == "terminated")
         {
             None
+        } else if record.owner.is_some() {
+            // A live owner keeps the settings it started with.
+            (!locked && !stopping(&record)).then_some("owner_lost")
         } else if drift.is_some() && !stopping(&record) {
             drift
         } else if !locked && record.phase == Phase::Creating && record.reason.is_some() {

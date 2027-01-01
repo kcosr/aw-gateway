@@ -6,6 +6,7 @@
 //! the former and fences any late acknowledgements via the record revision.
 mod bridge;
 mod lifecycle;
+pub(super) mod owner;
 #[cfg(feature = "peer")]
 pub(super) mod peer;
 mod projection;
@@ -72,7 +73,7 @@ struct Session<'a> {
     target: Option<&'a ModalTarget>,
     id: Identity,
     operation_id: String,
-    // Set only for the peer service. The CLI is interrupted by signals instead.
+    // The peer service and live owner handle cancellation outside the helper.
     service: Option<CancellationToken>,
 }
 
@@ -213,6 +214,30 @@ impl<'a> Session<'a> {
         meta.retire(record, reason, Stamp::now()?.unix_ms)
     }
 
+    // A replacement config, a missing record or a lost stop reply is not
+    // evidence that the provider stopped this particular sandbox.
+    async fn terminate_generation(&self, generation: &str) -> Result<()> {
+        use anyhow::ensure;
+        let current = || -> Result<(Option<String>, bool)> {
+            let meta = self.metadata()?;
+            Ok(match meta.receipt(&self.id)? {
+                Some(receipt) => (Some(receipt.generation), true),
+                None => (meta.get(&self.id)?.map(|r| r.generation), false),
+            })
+        };
+        let (found, ended) = current()?;
+        let found = found.context("the session's Modal record is missing")?;
+        ensure!(found == generation, refused("ownership"));
+        if !ended {
+            self.stop().await?;
+            ensure!(
+                current()? == (Some(found), true),
+                refused("termination_unconfirmed")
+            );
+        }
+        Ok(())
+    }
+
     fn diagnostic(&self, reason: &str) -> String {
         let name = &self.id.target;
         let id = &self.id.session_id;
@@ -228,7 +253,13 @@ impl<'a> Session<'a> {
                 "inspect the session, omit conflicting assertions or choose a new ID. See aw-gateway targets --json".into(),
             "config_changed" =>
                 "creation settings changed. Restore the prior settings to copy files out, then stop this VM and use a new session ID".into(),
+            "owner_session" =>
+                "use the owner controller for this target. To discard an abandoned VM, use stop or reconcile".into(),
+            "owner_lost" =>
+                format!("finish cleanup with aw-gateway stop {name} --session-id {id} or reconcile"),
             "session_collision" => "choose a new session ID".into(),
+            "untracked" | "session_ended" if self.target.is_some_and(|t| t.owner_profiles.is_some()) =>
+                "start the owner controller with a new session ID".into(),
             "untracked" | "session_ended" => format!(
                 "start a new session with aw-gateway up {name} --json and upload sources again"
             ),

@@ -209,6 +209,10 @@ pub(in crate::gateway::modal) struct Record {
     pub sandbox_id: Option<String>,
     pub command: Option<Command>,
     pub reason: Option<String>,
+    // Names the one process that may use this guest. It is fixed at
+    // reservation, so a later configuration edit cannot release the guest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 fn fingerprint(cfg: &ModalConfig, target: &ModalTarget) -> String {
@@ -281,6 +285,10 @@ impl Record {
             .validate()
             .map_err(super::super::invalid_resources)?;
         let generation = crate::random::random_hex(16)?;
+        let owner = match &target.owner_profiles {
+            Some(_) => Some(crate::random::random_hex(16)?),
+            None => None,
+        };
         let created_at = Stamp::now()?;
         let max_lifetime_seconds = target.max_lifetime.as_secs();
         let idle_timeout_seconds = target.idle_timeout.as_secs();
@@ -309,6 +317,7 @@ impl Record {
             sandbox_id: None,
             command: None,
             reason: None,
+            owner,
         })
     }
 
@@ -329,6 +338,7 @@ impl Record {
             && self.max_lifetime_seconds == target.max_lifetime.as_secs()
             && self.idle_timeout_seconds == target.idle_timeout.as_secs()
             && self.fingerprint == fingerprint(cfg, target)
+            && self.owner.is_some() == target.owner_profiles.is_some()
     }
 
     pub(super) fn validate(&self, scope: &Scope) -> Result<()> {
@@ -351,6 +361,7 @@ impl Record {
                     .as_ref()
                     .is_none_or(|id| provider_id(id, "sb-"))
                 && self.reason.as_deref().is_none_or(category)
+                && self.owner.as_deref().is_none_or(|id| hex(id, 32))
                 && limits(self.max_lifetime_seconds, self.idle_timeout_seconds)
                 && valid_unix_ms(self.expires_unix_ms)
                 && self.expires_unix_ms
@@ -361,6 +372,9 @@ impl Record {
             command.validate()?;
         }
         let origin = self.previous_phase.unwrap_or(self.phase);
+        // Only a clean worker leaves an owner's guest usable. After any other
+        // result it stays in Executing, where no further command can follow.
+        let owned = self.owner.is_some();
         ensure!(
             self.phase.stops() == self.previous_phase.is_some()
                 && !origin.stops()
@@ -371,18 +385,15 @@ impl Record {
                     Phase::Starting => self.sandbox_id.is_some() && self.command.is_none(),
                     Phase::Ready =>
                         self.sandbox_id.is_some()
-                            && self
-                                .command
-                                .as_ref()
-                                .is_none_or(|cmd| cmd.exit_code.is_some()
-                                    || cmd.delivery == Delivery::Rejected),
+                            && self.command.as_ref().is_none_or(|cmd| if owned {
+                                cmd.exit_code == Some(0) && cmd.delivery == Delivery::Complete
+                            } else {
+                                cmd.exit_code.is_some() || cmd.delivery == Delivery::Rejected
+                            }),
                     Phase::Executing =>
                         self.sandbox_id.is_some()
-                            && self
-                                .command
-                                .as_ref()
-                                .is_some_and(|cmd| cmd.delivery != Delivery::Rejected
-                                    && cmd.exit_code.is_none()),
+                            && self.command.as_ref().is_some_and(|cmd| owned
+                                || (cmd.delivery != Delivery::Rejected && cmd.exit_code.is_none())),
                     _ => false,
                 },
             "inconsistent Modal reservation phase"

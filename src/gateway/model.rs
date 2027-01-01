@@ -213,6 +213,10 @@ pub(super) enum TargetBackend {
     },
     Modal {
         kind: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_profiles_sha256: Option<BTreeMap<String, String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_pty_slots: Option<u16>,
         vars: BTreeMap<String, VariableMetadata>,
         resource_vars: serde_json::Value,
         resources: serde_json::Value,

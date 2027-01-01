@@ -2,7 +2,8 @@
 
 [AW Gateway](../README.md) · [Documentation](README.md) · [Podman setup](guides/podman.md#prepare-an-owner-target) · [Docker setup](guides/docker.md#prepare-an-owner-target)
 
-A local controller can keep one ephemeral container warm while a worker
+A local controller can keep a [worker on Modal](#modal-worker-sessions)
+or share a container on a Linux host. On Podman and Docker, a worker
 and interactive shells run side by side. The controller starts one
 `aw-gateway owner` foreground process. Each guest process has its own Unix
 stream. A shell waiting for a slow reader applies backpressure to that shell
@@ -10,6 +11,10 @@ while the worker continues on another connection. All processes still
 share the guest's CPU, memory, PID limit, filesystem and network access.
 
 ## Configure the target
+
+For Modal, follow [Run a live worker](guides/modal.md#run-a-live-worker)
+and use the [worker protocol below](#modal-worker-sessions). The container
+settings here apply to Podman and Docker.
 
 Start with the [rootless Podman example](../examples/podman/gateway-owner.toml)
 or the [rootful Docker example](../examples/docker/gateway-owner.toml).
@@ -137,6 +142,36 @@ of pending input or 4,096 queued input and resize frames. Exceeding either
 limit cancels that terminal. An explicit cancel bypasses queued input.
 Use terminal input (for instance byte `03` for Ctrl+C) to interrupt a
 foreground program while retaining its shell.
+
+## Modal worker sessions
+
+Start `owner` with a [dedicated Modal target](guides/modal.md#run-a-live-worker)
+and a fresh session ID. The controller still connects to a local Unix
+socket. The CLI contacts Modal over the existing outbound helper channel.
+The announcement adds `backend = "modal"`, `expires_unix_ms`,
+`idle_timeout_seconds` and `exec_timeout_seconds`. Check those limits
+before starting work. The remaining VM lifetime can shorten a worker's
+budget. `pty_slots` is always zero.
+
+Open one required worker at a time. The profile, instance, PID, binary
+streams and explicit stdin EOF follow the same protocol as local workers.
+Each open starts a separate provider exec and can take several seconds.
+Concurrent opens, terminal sizes, custom working directories and environment
+overrides are refused. Wait for the successful final frame before starting
+another worker or handing back the owner.
+
+The guest supervisor closes worker stdin after tag 3 and allows 15 seconds
+for exit. Only a zero exit with full stream delivery and provider-confirmed
+stdin EOF permits another open. Cancellation, worker failure, lost input or
+incomplete delivery ends the owner. Gateway attempts to terminate the VM
+and requires a matching termination receipt for a clean handback.
+
+If the host vanishes, the supervisor stops the worker process group
+after 20 seconds without input or a Gateway heartbeat. A process that
+created its own session can survive. The VM can still exist and accrue
+charges. Run `stop` or `reconcile` with the original configuration to
+confirm termination. An abandoned VM stays reserved until that confirmation.
+All files disappear on termination.
 
 ## End and recover
 

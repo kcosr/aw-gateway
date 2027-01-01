@@ -58,6 +58,20 @@ use = ["build-vm"]
 cpu = 8
 memory_mib = 16384
 
+# Exclusive live workers use the resource defaults and a private disk.
+# This example needs /usr/bin/python3 and /bin/cat in the offline VM.
+[targets.workers]
+kind = "modal"
+use = ["build-vm"]
+network_enabled = false
+owner_pty_slots = 0
+
+[targets.workers.owner_profiles.echo]
+argv = ["/bin/cat"]
+cwd = "/work"
+pty = false
+required = true
+
 # Launch variables apply separately to each invocation.
 [launches.compile]
 target = "builder"

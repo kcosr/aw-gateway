@@ -26,11 +26,13 @@ fn owner(dir: &tempfile::TempDir) -> Owner {
 fn only_fixed_profiles_can_open_processes_in_this_instance() {
     let tmp = tempfile::tempdir().unwrap();
     let owner = owner(&tmp);
+    let decode =
+        |bytes: &[u8]| decode_request(bytes, &owner.instance, &owner.profiles, &owner.token);
     let worker = json!({"instance":"current","profile":"echo"});
     let shell = json!({"instance":"current","profile":"shell","size":[80,24],
         "env":{"LANG":"C"},"cwd":"/work/dir"});
     for request in [&worker, &shell] {
-        owner.request(request.to_string().as_bytes()).unwrap();
+        decode(request.to_string().as_bytes()).unwrap();
     }
     for (base, key, value) in [
         (&worker, "instance", json!("stale")),
@@ -48,7 +50,7 @@ fn only_fixed_profiles_can_open_processes_in_this_instance() {
     ] {
         let mut bad = base.clone();
         bad[key] = value;
-        assert!(owner.request(bad.to_string().as_bytes()).is_err(), "{bad}");
+        assert!(decode(bad.to_string().as_bytes()).is_err(), "{bad}");
     }
 }
 

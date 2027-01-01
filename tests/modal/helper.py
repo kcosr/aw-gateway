@@ -2,8 +2,9 @@
 """Offline model of the Modal helper. Each invocation handles one real gateway request.
 
 The fake records synthetic requests outside the gateway state tree. It never
-imports a provider SDK or opens a network connection. The only guest program it
-runs is the gateway's own copier, kept below a directory for that sandbox.
+imports a provider SDK or opens a network connection. The only guest programs it
+runs are the gateway's own copier, kept below a directory for that sandbox, and
+its guard for an owner's worker.
 """
 
 from contextlib import suppress
@@ -100,6 +101,44 @@ def copier(argv, root):
     return code, received, drained, sent, diagnostic
 
 
+def guard(argv, work, instance):
+    """Relay the real worker guard until it exits, or None once the sandbox ends."""
+    child = subprocess.Popen(argv, cwd=work, env={"PATH": os.environ["PATH"]}, bufsize=0,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    received, drained, sent, diagnostic = 0, False, 0, b""
+    streams = [control, source, child.stdout, child.stderr]
+    try:
+        while child.stdout in streams or child.stderr in streams:
+            if (instance / "terminal").exists():
+                return None
+            for stream in select.select(streams, [], [], 0.01)[0]:
+                if stream is control:
+                    raise ConnectionAbortedError
+                data = os.read(stream.fileno(), 65536)
+                if not data:
+                    streams.remove(stream)
+                if stream is child.stdout:
+                    output.write(data)
+                    output.flush()
+                    sent += len(data)
+                elif stream is child.stderr:
+                    diagnostic += data
+                elif data:
+                    received += len(data)
+                    try:
+                        child.stdin.write(data)
+                    except BrokenPipeError:  # The worker failed before its input ended.
+                        streams.remove(source)
+                else:
+                    drained = True
+                    child.stdin.close()
+        return child.wait(), received, drained, sent, diagnostic
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait()
+
+
 def check(suite, work):
     """A build: read the uploaded input, leave a report and print to both streams."""
     assert source.read() == b""
@@ -135,19 +174,28 @@ def execute(request, instance):
     root = instance.resolve() / "root"
     code = received = sent = 0
     payload = diagnostic = b""
-    drained = argv[0] != "early-exit"
-    if argv[0] == "python3":
+    # The copier and the worker guard are both Python, with different flags.
+    program = "guard" if argv[1:4] == ["-I", "-u", "-c"] else argv[0]
+    drained = program != "early-exit"
+    if program == "guard" and fault == "bad-pid":
+        payload, drained = b"worker\n", False
+    elif program == "guard":
+        result = guard(argv, root / request["cwd"].lstrip("/"), instance)
+        if result is None:
+            return send("failure", category="unavailable", stage="stream")
+        code, received, drained, sent, diagnostic = result
+    elif program == "python3":
         code, received, drained, sent, diagnostic = copier(argv, root)
-    elif argv[0] == "/opt/check":
+    elif program == "/opt/check":
         code, payload, diagnostic = check(argv[1], root / request["cwd"].lstrip("/"))
-    elif argv[0] == "exit":
+    elif program == "exit":
         code = int(argv[1])
-    elif argv[0] == "duplex":
+    elif program == "duplex":
         # Send more than a pipe buffer before consuming input to require independent pumps.
         diagnostic = b"\xff\x00\x80" * 100000
     error.write(diagnostic)
     error.close()
-    if argv[0] not in ("python3", "/opt/check", "early-exit"):
+    if program not in ("guard", "python3", "/opt/check", "early-exit"):
         payload = source.read()
         received = len(payload)
     source.close()
@@ -161,6 +209,8 @@ def execute(request, instance):
         reply["stdout_bytes"] += 1
     if fault == "missing-eof":
         reply["stderr_eof"] = False
+    if fault == "lost-input":
+        reply["stdin_eof"] = False
     if fault == "bad-exit":
         reply["exit_code"] = -1
     if fault == "no-complete":

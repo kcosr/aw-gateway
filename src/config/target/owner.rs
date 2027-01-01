@@ -19,6 +19,13 @@ pub(super) fn validate_profiles(
             ),
         "owner profiles require local Podman or Docker on Linux"
     );
+    validate_profile_map(profiles)
+}
+
+/// The limits every backend places on a profile map.
+pub(in crate::config) fn validate_profile_map(
+    profiles: &BTreeMap<String, StreamProfile>,
+) -> anyhow::Result<()> {
     ensure!(
         !profiles.is_empty() && serde_json::to_vec(profiles)?.len() <= 32 * 1024,
         "owner profiles must be nonempty and fit in 32 KiB"
@@ -30,6 +37,20 @@ pub(super) fn validate_profiles(
             .with_context(|| format!("profile {name:?}"))?;
     }
     Ok(())
+}
+
+/// One SHA-256 per profile over its compact JSON. A controller pins the same
+/// value whichever backend runs the profile.
+pub(in crate::config) fn profile_digests(
+    profiles: &BTreeMap<String, StreamProfile>,
+) -> BTreeMap<String, String> {
+    profiles
+        .iter()
+        .map(|(name, profile)| {
+            let bytes = serde_json::to_vec(profile).expect("serializable stream profile");
+            (name.clone(), format!("{:x}", Sha256::digest(bytes)))
+        })
+        .collect()
 }
 
 impl TargetConfig {
@@ -103,15 +124,7 @@ impl TargetConfig {
     }
 
     pub(crate) fn owner_profile_digests(&self) -> Option<BTreeMap<String, String>> {
-        self.owner_profiles.as_ref().map(|profiles| {
-            profiles
-                .iter()
-                .map(|(name, profile)| {
-                    let bytes = serde_json::to_vec(profile).expect("serializable stream profile");
-                    (name.clone(), format!("{:x}", Sha256::digest(bytes)))
-                })
-                .collect()
-        })
+        self.owner_profiles.as_ref().map(profile_digests)
     }
 
     // Container reuse validation considers the whole target, including removed profiles.
