@@ -45,6 +45,10 @@
 
 ### Fixed
 
+- Preserve the owner's local control directory if the Docker daemon changes
+  during shutdown. Retry cleanup against the original daemon.
+  ([#9](https://github.com/kcosr/aw-gateway/pull/9))
+
 - Refuse new work when Podman cannot verify a dedicated cgroup for a
   running container with structured limits and the `cgroupfs` manager.
   This also affects existing containers. [Check delegation](docs/guides/podman.md#check-resource-limits)

@@ -213,6 +213,7 @@ impl Runtime {
             .container_runtime
             .inspect_instance(&record.container)
             .await?;
+        self.check_owner_engine().await?;
         match current {
             None if report.removed => {
                 record.stage = Stage::Removed;

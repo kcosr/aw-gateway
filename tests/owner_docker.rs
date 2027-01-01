@@ -427,8 +427,17 @@ fn stopping_an_interrupted_docker_owner_needs_the_same_engine_to_confirm_removal
     // A different daemon answers as soon as the stop has returned. Its
     // empty inventory says nothing about the guest that was stopped.
     let dir = interrupted_owner();
+    let control = dir
+        .path("ctl")
+        .join(dir.read_record()["container"].as_str().unwrap())
+        .join("control.token");
+    assert!(control.is_file());
     dir.set_case("swap-after-stop");
     dir.command(STOP).assert().failure();
+    assert!(
+        control.is_file(),
+        "old engine still owns the control directory"
+    );
     assert!(dir.record().exists());
     assert!(dir.path("container").exists());
     assert!(!dir.removed());
@@ -438,5 +447,6 @@ fn stopping_an_interrupted_docker_owner_needs_the_same_engine_to_confirm_removal
     assert!(dir.removed());
     assert!(!dir.path("container").exists());
     assert_eq!(dir.records(), 0);
+    assert!(!control.exists());
     dir.assert_contract_kept("stop across engines");
 }
