@@ -406,6 +406,17 @@ impl GatewayConfig {
         targets: &BTreeMap<String, TargetConfig>,
     ) -> anyhow::Result<()> {
         for (name, target) in targets {
+            if target.owner_profiles.is_some()
+                && self.runtime.runtime_type == ContainerRuntimeType::Docker
+            {
+                anyhow::ensure!(
+                    self.runtime
+                        .docker_host
+                        .as_deref()
+                        .is_some_and(|h| h.starts_with("unix:///")),
+                    "target {name:?} requires an explicit local runtime.docker_host Unix socket"
+                );
+            }
             if self.runtime.runtime_type == ContainerRuntimeType::AppleContainer {
                 for (index, mount) in target.container_mounts.iter().enumerate() {
                     if mount

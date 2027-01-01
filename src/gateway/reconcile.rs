@@ -278,6 +278,7 @@ impl Runtime {
                     "recorded container was renamed"
                 );
             }
+            self.check_owner_engine().await?;
             remove_if_exists(&path)?;
         }
         Ok(())
@@ -301,6 +302,7 @@ impl Runtime {
         record.matches_identity(self)?;
         record.verify_instance(self, inspect)?;
         if !self.sessions_busy()? {
+            self.check_owner_engine().await?;
             return remove_if_exists(&path);
         }
         record.stage = match self
@@ -315,6 +317,7 @@ impl Runtime {
             }
             _ => anyhow::bail!("container changed during explicit stop"),
         };
+        self.check_owner_engine().await?;
         record.post_stop_pending = false;
         record.save(self)
     }
@@ -384,6 +387,7 @@ impl Runtime {
         outcome: Option<SessionOutcome>,
         report: &mut Report,
     ) -> anyhow::Result<()> {
+        self.check_owner_engine().await?;
         let Some((inspect, state)) = self
             .container_runtime
             .inspect_instance(&record.container)
@@ -496,6 +500,7 @@ impl Runtime {
         outcome: Option<SessionOutcome>,
         report: &mut Report,
     ) -> anyhow::Result<()> {
+        self.check_owner_engine().await?;
         if let Some(outcome) = outcome {
             if self.should_cleanup_workspace(outcome) {
                 self.remove_idle_workspace(Some(&record.creation)).await?;

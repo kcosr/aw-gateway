@@ -12,8 +12,12 @@ pub(super) fn validate_profiles(
     kind: ContainerRuntimeType,
 ) -> anyhow::Result<()> {
     ensure!(
-        cfg!(target_os = "linux") && kind == ContainerRuntimeType::Podman,
-        "owner profiles require Linux Podman"
+        cfg!(target_os = "linux")
+            && matches!(
+                kind,
+                ContainerRuntimeType::Podman | ContainerRuntimeType::Docker
+            ),
+        "owner profiles require local Podman or Docker on Linux"
     );
     ensure!(
         !profiles.is_empty() && serde_json::to_vec(profiles)?.len() <= 32 * 1024,
@@ -45,6 +49,13 @@ impl TargetConfig {
             self.mode == TargetMode::Ephemeral
                 && self.access.method == TargetAccessMethod::RuntimeExec,
             "owner profiles require an ephemeral runtime_exec target"
+        );
+        ensure!(
+            self.runtime
+                .extra_run_args
+                .iter()
+                .all(|arg| !matches!(arg.split('=').next(), Some("--restart" | "--rm"))),
+            "owner targets require Gateway-managed removal and no restart policy"
         );
         let agent = &self.container_agent;
         ensure!(

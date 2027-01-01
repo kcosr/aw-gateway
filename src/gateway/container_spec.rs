@@ -133,20 +133,36 @@ impl Runtime {
 
     pub(super) async fn ensure_workspace_unmounted(&self) -> anyhow::Result<()> {
         let workspace = crate::paths::physical(&self.paths.workspace)?;
-        for container in self.container_runtime.potential_workspace_mounts().await? {
-            if let Some(other) = container.labels.get(WORKSPACE_SOURCE_LABEL) {
-                let mounted =
-                    crate::paths::physical(std::path::Path::new(other)).with_context(|| {
+        for mount in self.container_runtime.potential_workspace_mounts().await? {
+            // Docker lists other accounts on a shared engine. Never require
+            // access to a different account's private, disjoint directories.
+            let source = &mount.source;
+            let mounted = match crate::paths::physical(source) {
+                Ok(path) => path,
+                Err(e)
+                    if mount.uid.is_some_and(|uid| uid != self.identity.user.uid)
+                        && source.is_absolute()
+                        && !source.starts_with(&workspace)
+                        && !workspace.starts_with(source)
+                        && e.downcast_ref::<std::io::Error>().is_some_and(|err| {
+                            err.kind() == std::io::ErrorKind::PermissionDenied
+                        }) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
                         format!(
                             "resolve workspace for running container {:?}",
-                            container.name
+                            mount.container
                         )
-                    })?;
-                anyhow::ensure!(
-                    mounted != workspace,
-                    "workspace is already mounted by a running Gateway container"
-                );
-            }
+                    });
+                }
+            };
+            anyhow::ensure!(
+                !mounted.starts_with(&workspace) && !workspace.starts_with(mounted),
+                "workspace is already mounted by a running Gateway container"
+            );
         }
         Ok(())
     }
@@ -637,9 +653,18 @@ impl Runtime {
             anyhow::ensure!(
                 !args.iter().any(|arg| matches!(
                     arg.split('=').next(),
-                    Some("--init" | "--entrypoint" | "--pid" | "--userns" | "--user" | "-u")
+                    Some(
+                        "--init"
+                            | "--entrypoint"
+                            | "--pid"
+                            | "--userns"
+                            | "--user"
+                            | "-u"
+                            | "--restart"
+                            | "--rm"
+                    )
                 )),
-                "owner profiles require the standard agent entrypoint, user and PID namespace"
+                "owner profiles require the standard agent entrypoint, user, lifecycle and PID namespace"
             );
         }
         if let Some(enabled) = self.target.network_enabled {

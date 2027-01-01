@@ -4,6 +4,13 @@
 
 ### Added
 
+- Run an [exclusive workspace owner](docs/guides/docker.md#prepare-an-owner-target)
+  on native Linux Docker. Set `runtime.docker_host` to a local rootful
+  Docker socket with user namespace remapping disabled. Omit `--restart`
+  and `--rm` from Docker and Podman owner targets so Gateway can verify
+  removal before releasing the workspace.
+  ([#8](https://github.com/kcosr/aw-gateway/pull/8))
+
 - Keep a worker and optional terminal sessions in one Linux Podman
   container with [local workspace ownership](docs/owner.md). Configure
   an exclusive target with `owner_profiles` and install the matching

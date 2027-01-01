@@ -153,7 +153,10 @@ impl ContainerRuntime {
         Ok(())
     }
 
-    async fn endpoint_probe(&self, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    pub(super) async fn endpoint_output(
+        &self,
+        args: &[&str],
+    ) -> anyhow::Result<std::process::Output> {
         let mut command = self.async_command().await?;
         let output = tokio::time::timeout(
             PROBE_TIMEOUT,
@@ -161,6 +164,11 @@ impl ContainerRuntime {
         )
         .await
         .context("reconcile runtime endpoint check timed out")??;
+        Ok(output)
+    }
+
+    pub(super) async fn endpoint_probe(&self, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+        let output = self.endpoint_output(args).await?;
         anyhow::ensure!(
             output.status.success(),
             "reconcile runtime endpoint check failed ({})",

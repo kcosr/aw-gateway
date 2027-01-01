@@ -276,6 +276,12 @@ impl Runtime {
             }
             hash.update(uuid);
         }
+        // A daemon replacement on the same socket cannot prove removal.
+        if let Some(engine) = &self.docker_owner_engine {
+            hash.update(b"docker-owner\0");
+            hash.update(engine.as_bytes());
+            hash.update([0]);
+        }
         hash.update(self.identity.user.uid.to_le_bytes());
         hash.update(
             directory(&self.identity.user, &self.cfg)

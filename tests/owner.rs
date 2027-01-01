@@ -10,6 +10,22 @@ use tempfile::TempDir;
 const SAMPLE: &str = include_str!("../examples/podman/gateway-owner.toml");
 
 #[test]
+fn docker_owner_requires_an_explicit_local_socket_and_gateway_lifecycle() {
+    let docker = include_str!("../examples/docker/gateway-owner.toml");
+    let config: GatewayConfig = toml::from_str(docker).unwrap();
+    config.validate().unwrap();
+    for changed in [
+        docker.replace("unix:///var/run/docker.sock", "tcp://engine.example:2376"),
+        docker.replace("docker_host = \"unix:///var/run/docker.sock\"", ""),
+        docker.replace("--pull=never", "--restart=always"),
+        SAMPLE.replace("--pull=never", "--rm"),
+    ] {
+        let config: GatewayConfig = toml::from_str(&changed).unwrap();
+        assert!(config.validate().is_err());
+    }
+}
+
+#[test]
 fn owner_profiles_are_reserved_for_exclusive_local_targets() {
     let config: GatewayConfig = toml::from_str(SAMPLE).unwrap();
     config.validate().unwrap();

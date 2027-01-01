@@ -69,7 +69,11 @@ impl FailedStartCleanup {
         cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> anyhow::Result<()> {
         let engine = &runtime.container_runtime;
-        engine.clone().validate_recovery_endpoint().await?;
+        if runtime.docker_owner_engine.is_some() {
+            runtime.check_owner_engine().await?;
+        } else {
+            engine.clone().validate_recovery_endpoint().await?;
+        }
         let cancelled = || cancel.is_some_and(|token| token.is_cancelled());
         ensure!(!cancelled(), "owner startup cancelled");
         let id = self.creation_result(engine.create_instance(spec).await)?;
@@ -88,6 +92,10 @@ impl FailedStartCleanup {
         );
         runtime.validate_labels(&created)?;
         runtime.validate_recovery_scope(&created)?;
+        if runtime.docker_owner_engine.is_some() {
+            engine.verify_docker_owner(&id).await?;
+            runtime.check_owner_engine().await?;
+        }
         ensure!(!cancelled(), "owner startup cancelled");
         engine.start(&id).await
     }
@@ -187,6 +195,7 @@ impl FailedStartCleanup {
     // The lifecycle lock still covers this attempt. The current session's
     // marker is present during rollback, but it holds no admission.
     async fn rollback_instance(&self, runtime: &Runtime, creation: &str) -> anyhow::Result<()> {
+        runtime.check_owner_engine().await?;
         ensure!(!runtime.sessions_busy()?, "another session is active");
         if !self.for_session {
             ensure!(!runtime.has_live_markers()?, "another session is active");
