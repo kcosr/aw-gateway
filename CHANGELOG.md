@@ -4,6 +4,13 @@
 
 ### Added
 
+- Run successive worker processes in one offline [Modal VM](docs/guides/modal.md#run-a-live-worker)
+  through the local `owner` command. Configure a separate worker-only
+  target. Its files last until termination and hosted compute can incur
+  charges. Use `stop` or `reconcile` to finish interrupted cleanup. Drain
+  owners before rolling back.
+  ([#9](https://github.com/kcosr/aw-gateway/pull/9))
+
 - Run an [exclusive workspace owner](docs/guides/docker.md#prepare-an-owner-target)
   on native Linux Docker. Set `runtime.docker_host` to a local rootful
   Docker socket with user namespace remapping disabled. Omit `--restart`
