@@ -24,6 +24,14 @@ use super::socket::{bind_private_unix_socket, validate_control_peer};
 use super::state::{AgentState, StartPhase};
 use super::status::status_payload;
 
+#[cfg(target_os = "linux")]
+#[path = "owner.rs"]
+mod owner;
+#[cfg(target_os = "linux")]
+use owner::Owner;
+#[cfg(not(target_os = "linux"))]
+enum Owner {}
+
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONTROL_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_CONTROL_CONNECTIONS: usize = 256;
@@ -38,6 +46,12 @@ const _: () = assert!(MAX_CONTROL_SESSION_HOLDS < MAX_CONTROL_CONNECTIONS);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 pub(super) async fn run_control_socket(state: Arc<AgentState>, path: &Path) -> anyhow::Result<()> {
+    let owner = match std::env::var_os("AW_GATEWAY_OWNER") {
+        None => None,
+        #[cfg(target_os = "linux")]
+        Some(flag) if flag == "1" => Some(Owner::start(&state)?),
+        Some(_) => anyhow::bail!("invalid or unsupported AW_GATEWAY_OWNER"),
+    };
     let listener = bind_private_unix_socket(path, state.socket_owner).await?;
     let connection_slots = Arc::new(Semaphore::new(MAX_CONTROL_CONNECTIONS));
     let session_slots = Arc::new(Semaphore::new(MAX_CONTROL_SESSION_HOLDS));
@@ -50,6 +64,12 @@ pub(super) async fn run_control_socket(state: Arc<AgentState>, path: &Path) -> a
                 continue;
             }
         };
+        // A process in this container can have the same UID as the host user.
+        // In a private PID namespace only an external peer has no visible PID.
+        #[cfg(target_os = "linux")]
+        if owner.is_some() && !Owner::external_peer(&stream) {
+            continue;
+        }
         let Ok(connection_permit) = connection_slots.clone().try_acquire_owned() else {
             tracing::warn!(
                 limit = MAX_CONTROL_CONNECTIONS,
@@ -59,9 +79,10 @@ pub(super) async fn run_control_socket(state: Arc<AgentState>, path: &Path) -> a
         };
         let state = state.clone();
         let session_slots = session_slots.clone();
+        let owner = owner.clone();
         tokio::spawn(async move {
             let _connection_permit = connection_permit;
-            if let Err(err) = handle_control_connection(state, stream, session_slots).await {
+            if let Err(err) = handle_control_connection(state, stream, session_slots, owner).await {
                 tracing::warn!(error = %err, "control connection failed");
             }
         });
@@ -117,24 +138,34 @@ async fn handle_control_connection(
     state: Arc<AgentState>,
     stream: UnixStream,
     session_slots: Arc<Semaphore>,
+    owner: Option<Arc<Owner>>,
 ) -> anyhow::Result<()> {
     validate_control_peer(&stream, state.socket_owner.map(|owner| owner.uid))?;
+    let limit = if owner.is_some() {
+        128 * 1024
+    } else {
+        MAX_CONTROL_REQUEST_BYTES
+    };
     let mut reader = BufReader::new(stream);
-    let line =
-        match tokio::time::timeout(CONTROL_READ_TIMEOUT, read_control_request(&mut reader)).await {
-            Ok(Ok(line)) => line,
-            Ok(Err(err)) if err.to_string().contains("exceeds") => {
-                let response = ControlFailure::new(
-                    serde_json::Value::Null,
-                    "request_too_large",
-                    "control request is too large",
-                );
-                write_control_response(reader.into_inner(), response).await?;
-                return Ok(());
-            }
-            Ok(Err(err)) => return Err(err),
-            Err(_) => anyhow::bail!("timed out reading control request"),
-        };
+    let line = match tokio::time::timeout(
+        CONTROL_READ_TIMEOUT,
+        read_control_request(&mut reader, limit),
+    )
+    .await
+    {
+        Ok(Ok(line)) => line,
+        Ok(Err(err)) if err.to_string().contains("exceeds") => {
+            let response = ControlFailure::new(
+                serde_json::Value::Null,
+                "request_too_large",
+                "control request is too large",
+            );
+            write_control_response(reader.into_inner(), response).await?;
+            return Ok(());
+        }
+        Ok(Err(err)) => return Err(err),
+        Err(_) => anyhow::bail!("timed out reading control request"),
+    };
     let Some(line) = line else {
         anyhow::bail!("empty control request");
     };
@@ -147,6 +178,7 @@ async fn handle_control_connection(
             return Ok(());
         }
     };
+    drop(line);
     let envelope = match ControlEnvelope::decode(&request) {
         DecodedControlEnvelope::Request(envelope) => envelope,
         DecodedControlEnvelope::UnknownMethod(id) => {
@@ -155,12 +187,30 @@ async fn handle_control_connection(
             return Ok(());
         }
     };
+    drop(request);
     let ControlEnvelope { id, request } = envelope;
     if let Some(response) = unauthorized_if_needed(&state, &request, &id) {
         write_control_response(reader.into_inner(), response).await?;
         return Ok(());
     }
     match request {
+        ControlRequest::Own(_) | ControlRequest::OpenStream(_) => {
+            #[cfg(target_os = "linux")]
+            if let Some(owner) = owner {
+                anyhow::ensure!(reader.buffer().is_empty(), "unexpected stream header data");
+                anyhow::ensure!(!state.shutting_down.load(Ordering::SeqCst));
+                anyhow::ensure!(*state.start_phase.borrow() == StartPhase::Started);
+                state.active_sessions.fetch_add(1, Ordering::SeqCst);
+                let result = owner.serve(reader.into_inner(), id, request, &state).await;
+                state.active_sessions.fetch_sub(1, Ordering::SeqCst);
+                return result;
+            }
+            write_control_response(
+                reader.into_inner(),
+                ControlFailure::new(id, "unsupported", "owned streams unavailable"),
+            )
+            .await?;
+        }
         ControlRequest::Status => {
             let response = ControlSuccess::new(id, status_payload(&state).await);
             write_control_response(reader.into_inner(), response).await?;
@@ -236,6 +286,7 @@ async fn handle_control_connection(
 
 async fn read_control_request(
     reader: &mut BufReader<UnixStream>,
+    limit: usize,
 ) -> anyhow::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     loop {
@@ -248,8 +299,8 @@ async fn read_control_request(
             .position(|byte| *byte == b'\n')
             .map(|index| index + 1)
             .unwrap_or(available.len());
-        if line.len() + end > MAX_CONTROL_REQUEST_BYTES {
-            anyhow::bail!("control request exceeds {MAX_CONTROL_REQUEST_BYTES} bytes");
+        if line.len() + end > limit {
+            anyhow::bail!("control request exceeds {limit} bytes");
         }
         line.extend_from_slice(&available[..end]);
         reader.consume(end);

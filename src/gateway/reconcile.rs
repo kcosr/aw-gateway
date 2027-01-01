@@ -329,11 +329,28 @@ impl Runtime {
         let lock = self.acquire_lifecycle_lock().await?;
         let path = self.record_path(&session.recovery.as_ref().unwrap().creation);
         drop(session);
+        let owner = self.target.owner_profiles.is_some();
         let Some(mut record) = Record::read(&path)? else {
+            ensure!(!owner, "missing owner recovery record");
             return Ok(());
         };
         record.matches_session(self)?;
         if self.sessions_busy()? || self.has_live_markers()? {
+            ensure!(!owner, "owner session still busy");
+            return Ok(());
+        }
+        if owner {
+            self.finish_cleanup(&mut record, false, Some(outcome), &mut Report::default())
+                .await?;
+            ensure!(
+                !path.try_exists()?
+                    && self
+                        .container_runtime
+                        .inspect(&record.container)
+                        .await?
+                        .is_none(),
+                "owner removal unconfirmed"
+            );
             return Ok(());
         }
         if record.stage == Stage::Active && !record.grace.is_zero() {

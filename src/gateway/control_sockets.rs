@@ -278,6 +278,50 @@ impl Runtime {
         Ok(path)
     }
 
+    // Called under the lifecycle lock, after checking the instance is absent.
+    pub(super) fn prepare_owner_state(&self) -> anyhow::Result<()> {
+        let dir = self
+            .paths
+            .control_sockets
+            .owner_dir
+            .as_ref()
+            .context("missing owner directory")?;
+        drop(self.hold_session()?);
+        anyhow::ensure!(!self.sessions_busy()?, "another owner is still active");
+        ensure_control_socket_dir(dir)?;
+        anyhow::ensure!(
+            self.is_private_owner_dir(dir) && !self.workspace_has_live_markers()?,
+            "owner directory unavailable"
+        );
+        self.remove_owner_mount()?;
+        crate::fileutil::remove_if_exists(&dir.join("owner.sock"))?;
+        crate::fileutil::remove_if_exists(&self.control_token_path())?;
+        Ok(())
+    }
+
+    fn is_private_owner_dir(&self, dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(dir).is_ok_and(|m| {
+            m.is_dir() && m.uid() == self.identity.user.uid && m.mode() & 0o777 == 0o700
+        })
+    }
+
+    // The lifecycle lock and confirmed absence protect this dedicated guest
+    // mount. Only recurse when our host-only token identifies an owned leaf.
+    // remove_dir_all on Linux unlinks symlinks without following their targets.
+    fn remove_owner_mount(&self) -> anyhow::Result<()> {
+        let mount = &self.paths.control_sockets.host_dir;
+        match std::fs::remove_dir(mount) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                self.control_token().context("unrecognized owner mount")?;
+                std::fs::remove_dir_all(mount).context("remove owner socket mount")
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(super) fn prepare_control_socket_dir(&self) -> anyhow::Result<()> {
         if self.paths.control_sockets.default_host_dir {
             let run_user_dir = PathBuf::from(format!("/run/user/{}", self.identity.user.uid));
@@ -429,6 +473,25 @@ impl Runtime {
     }
 
     pub(super) fn cleanup_control_socket_dir(&self) {
+        if let Some(dir) = &self.paths.control_sockets.owner_dir {
+            if !self.is_private_owner_dir(dir) {
+                return;
+            }
+            if let Err(error) = self.remove_owner_mount() {
+                tracing::warn!(%error, "could not clean up owner socket mount");
+                return;
+            }
+            // Do not follow links, and only remove this session's own files.
+            let _ = std::fs::remove_file(dir.join("owner.sock"));
+            let _ = std::fs::remove_file(self.control_token_path());
+            self.prune_owner_markers();
+            let _ = std::fs::remove_dir(dir);
+            return;
+        }
+        self.cleanup_guest_socket_dir();
+    }
+
+    fn cleanup_guest_socket_dir(&self) {
         match std::fs::symlink_metadata(&self.paths.control_sockets.host_dir) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 tracing::warn!(
@@ -623,7 +686,10 @@ pub(super) fn render_control_socket_paths(
             host_dir.display()
         );
     }
-    validate_control_socket_host_dir(&host_dir, runtime_id, user)?;
+    // Owner endpoints can also use the full container name to distinguish
+    // separate boots while keeping all per-boot files in one removable leaf.
+    let owner_name = target.owner_profiles.as_ref().map(|_| container_name);
+    validate_control_socket_host_dir(&host_dir, runtime_id, owner_name, user)?;
     let container_dir = PathBuf::from(template::render(&cfg.container_dir, &vars)?);
     if !container_dir.is_absolute() {
         anyhow::bail!(
@@ -632,7 +698,16 @@ pub(super) fn render_control_socket_paths(
         );
     }
 
+    // Only the child directory is bind-mounted. The parent is reserved for
+    // the host stream socket, session markers and agent control credential.
+    let owner_dir = target.owner_profiles.as_ref().map(|_| host_dir.clone());
+    let host_dir = if owner_dir.is_some() {
+        host_dir.join("g")
+    } else {
+        host_dir
+    };
     Ok(ControlSocketPaths {
+        owner_dir,
         host_agent_socket: host_dir.join("agent.sock"),
         host_ssh_socket: host_dir.join("ssh.sock"),
         container_agent_socket: container_dir.join("agent.sock"),
@@ -646,6 +721,7 @@ pub(super) fn render_control_socket_paths(
 fn validate_control_socket_host_dir(
     host_dir: &Path,
     runtime_id: &str,
+    owner_name: Option<&str>,
     user: &UserContext,
 ) -> anyhow::Result<()> {
     if host_dir
@@ -679,7 +755,7 @@ fn validate_control_socket_host_dir(
             host_dir.display()
         );
     };
-    if leaf != runtime_id {
+    if leaf != runtime_id && Some(leaf) != owner_name {
         anyhow::bail!(
             "control_sockets.host_dir must end with runtime_id {runtime_id:?} so cleanup only removes the runtime leaf, got {}",
             host_dir.display()

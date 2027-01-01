@@ -1,5 +1,8 @@
+use anyhow::ensure;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 pub(crate) type ControlRequestId = serde_json::Value;
 
@@ -54,6 +57,14 @@ impl ControlEnvelope {
         let params = value.get("params");
         let request = match method {
             "status" => ControlRequest::Status,
+            "own" => match serde_json::from_value(params.cloned().unwrap_or_default()) {
+                Ok(p) => ControlRequest::Own(p),
+                Err(_) => return DecodedControlEnvelope::UnknownMethod(id),
+            },
+            "open_stream" => match serde_json::from_value(params.cloned().unwrap_or_default()) {
+                Ok(p) => ControlRequest::OpenStream(p),
+                Err(_) => return DecodedControlEnvelope::UnknownMethod(id),
+            },
             "release_start" => ControlRequest::ReleaseStart(ReleaseStartParams {
                 token: string_param(params, "token"),
             }),
@@ -87,6 +98,8 @@ impl Serialize for ControlEnvelope {
         state.serialize_field("method", self.request.method())?;
         match &self.request {
             ControlRequest::Status => {}
+            ControlRequest::Own(params) => state.serialize_field("params", params)?,
+            ControlRequest::OpenStream(params) => state.serialize_field("params", params)?,
             ControlRequest::ReleaseStart(params) => state.serialize_field("params", params)?,
             ControlRequest::SessionHold(params) => state.serialize_field("params", params)?,
             ControlRequest::Shutdown(params) => state.serialize_field("params", params)?,
@@ -105,6 +118,8 @@ pub(crate) enum DecodedControlEnvelope {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ControlRequest {
     Status,
+    Own(OwnerParams),
+    OpenStream(StreamParams),
     ReleaseStart(ReleaseStartParams),
     SessionHold(SessionHoldParams),
     Shutdown(ShutdownParams),
@@ -115,6 +130,8 @@ impl ControlRequest {
     pub(crate) fn method(&self) -> &'static str {
         match self {
             Self::Status => "status",
+            Self::Own(_) => "own",
+            Self::OpenStream(_) => "open_stream",
             Self::ReleaseStart(_) => "release_start",
             Self::SessionHold(_) => "session_hold",
             Self::Shutdown(_) => "shutdown",
@@ -125,6 +142,7 @@ impl ControlRequest {
     pub(crate) fn auth_requirement(&self) -> AuthRequirement {
         match self {
             Self::Status => AuthRequirement::None,
+            Self::Own(_) | Self::OpenStream(_) => AuthRequirement::ControlToken,
             Self::ReleaseStart(_) | Self::SessionHold(_) | Self::Shutdown(_) | Self::ReapNow(_) => {
                 AuthRequirement::ControlToken
             }
@@ -134,11 +152,135 @@ impl ControlRequest {
     pub(crate) fn token(&self) -> Option<&str> {
         match self {
             Self::Status => None,
+            Self::Own(p) => Some(&p.token),
+            Self::OpenStream(p) => Some(&p.token),
             Self::ReleaseStart(params) => params.token.as_deref(),
             Self::SessionHold(params) => params.token.as_deref(),
             Self::Shutdown(params) => params.token.as_deref(),
             Self::ReapNow(params) => params.token.as_deref(),
         }
+    }
+}
+
+/// Operator-defined child process, pinned for the duration of one owned boot.
+/// Field order also fixes the JSON representation used for the profile digest.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StreamProfile {
+    pub argv: Vec<String>,
+    pub cwd: String,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub allow_env: Vec<String>,
+    pub pty: bool,
+    pub required: bool,
+}
+
+fn absolute_path(value: &str) -> bool {
+    let path = Path::new(value);
+    path.is_absolute()
+        && !value.contains('\0')
+        && !path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+}
+
+impl StreamProfile {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.pty != self.required,
+            "pipes must be required and terminals must be optional"
+        );
+        ensure!(
+            self.pty || self.allow_env.is_empty(),
+            "only terminals accept environment overrides"
+        );
+        ensure!(absolute_path(&self.cwd), "invalid profile cwd");
+        ensure!(
+            self.argv.first().is_some_and(|s| absolute_path(s))
+                && self.argv.iter().all(|s| !s.contains('\0')),
+            "invalid profile command"
+        );
+        for key in self.env.keys().chain(&self.allow_env) {
+            crate::config::validate_env_key(key)?;
+            ensure!(!key.starts_with("AW_"), "reserved profile environment key");
+        }
+        ensure!(
+            !self.env.values().any(|s| s.contains('\0')),
+            "invalid profile environment"
+        );
+        ensure!(
+            self.allow_env.iter().collect::<BTreeSet<_>>().len() == self.allow_env.len(),
+            "duplicate profile environment key"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn validate_request(&self, params: &StreamParams) -> anyhow::Result<()> {
+        ensure!(
+            self.pty == params.size.is_some(),
+            "invalid terminal parameters"
+        );
+        if let Some([cols, rows]) = params.size {
+            ensure!(
+                (2..=240).contains(&cols) && (1..=80).contains(&rows),
+                "invalid terminal size"
+            );
+        }
+        if let Some(path) = &params.cwd {
+            ensure!(
+                self.pty && absolute_path(path) && Path::new(path).starts_with(&self.cwd),
+                "invalid terminal working directory"
+            );
+        }
+        ensure!(
+            params
+                .env
+                .iter()
+                .all(|(key, value)| self.allow_env.contains(key) && !value.contains('\0')),
+            "invalid stream environment"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerParams {
+    pub(crate) token: String,
+    pub(crate) profiles: BTreeMap<String, StreamProfile>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StreamParams {
+    pub(crate) token: String,
+    pub(crate) instance: String,
+    pub(crate) profile: String,
+    pub(crate) size: Option<[u16; 2]>,
+    pub(crate) env: BTreeMap<String, String>,
+    pub(crate) cwd: Option<String>,
+}
+
+// Never include profile commands, environment values or control tokens in diagnostics.
+impl std::fmt::Debug for StreamProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamProfile")
+            .field("pty", &self.pty)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for OwnerParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnerParams").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for StreamParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamParams").finish_non_exhaustive()
     }
 }
 
@@ -362,6 +504,159 @@ fn bool_param(params: Option<&serde_json::Value>, key: &str) -> Option<bool> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    fn shell() -> StreamProfile {
+        serde_json::from_value(json!({
+            "argv":["/bin/bash","-i"],"cwd":"/work",
+            "env":{"HOME":"/work"},"allow_env":["LANG","HISTFILE"],
+            "pty":true,"required":false
+        }))
+        .unwrap()
+    }
+
+    fn open() -> StreamParams {
+        StreamParams {
+            token: "control-secret".into(),
+            instance: "boot".into(),
+            profile: "shell".into(),
+            size: Some([100, 30]),
+            env: [("HISTFILE".into(), String::new())].into(),
+            cwd: Some("/work/subdir".into()),
+        }
+    }
+
+    #[test]
+    fn owner_control_requests_are_authenticated_strict_and_redacted() {
+        let mut stream = open();
+        stream.env.insert("LANG".into(), "synthetic-secret".into());
+        let owner = OwnerParams {
+            token: stream.token.clone(),
+            profiles: [("shell".into(), shell())].into(),
+        };
+        for request in [
+            ControlRequest::Own(owner),
+            ControlRequest::OpenStream(stream),
+        ] {
+            assert_eq!(request.auth_requirement(), AuthRequirement::ControlToken);
+            assert_eq!(request.token(), Some("control-secret"));
+            assert!(!format!("{request:?}").contains("secret"));
+            let envelope = ControlEnvelope {
+                id: json!(73),
+                request,
+            };
+            let mut wire = serde_json::to_value(&envelope).unwrap();
+            assert_eq!(
+                ControlEnvelope::decode(&wire),
+                DecodedControlEnvelope::Request(envelope)
+            );
+            wire["params"]["extra"] = json!(true);
+            assert_eq!(
+                ControlEnvelope::decode(&wire),
+                DecodedControlEnvelope::UnknownMethod(json!(73))
+            );
+        }
+    }
+
+    #[test]
+    fn profile_rejects_invalid_authority_and_nonabsolute_commands() {
+        let profile = shell();
+        profile.validate().unwrap();
+        for invalid in [
+            StreamProfile {
+                argv: vec![],
+                ..profile.clone()
+            },
+            StreamProfile {
+                argv: vec!["bash".into()],
+                ..profile.clone()
+            },
+            StreamProfile {
+                cwd: "/work/../tmp".into(),
+                ..profile.clone()
+            },
+            StreamProfile {
+                required: true,
+                ..profile.clone()
+            },
+            StreamProfile {
+                pty: false,
+                required: true,
+                ..profile.clone()
+            },
+            StreamProfile {
+                allow_env: vec!["AW_CONTAINER_CONTROL_TOKEN".into()],
+                ..profile.clone()
+            },
+            StreamProfile {
+                allow_env: vec!["FOO".into(), "FOO".into()],
+                ..profile.clone()
+            },
+            StreamProfile {
+                env: [("BAD=KEY".into(), "".into())].into(),
+                ..profile.clone()
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn profile_bounds_terminal_directory_input_environment_and_dimensions() {
+        let profile = shell();
+        let valid = open();
+        profile.validate_request(&valid).unwrap();
+        for invalid in [
+            StreamParams {
+                cwd: Some("/workspace".into()),
+                ..valid.clone()
+            },
+            StreamParams {
+                cwd: Some("/work/../tmp".into()),
+                ..valid.clone()
+            },
+            StreamParams {
+                cwd: Some("work/subdir".into()),
+                ..valid.clone()
+            },
+            StreamParams {
+                size: None,
+                ..valid.clone()
+            },
+            StreamParams {
+                size: Some([1, 24]),
+                ..valid.clone()
+            },
+            StreamParams {
+                size: Some([80, 81]),
+                ..valid.clone()
+            },
+            StreamParams {
+                env: [("HOME".into(), "/tmp".into())].into(),
+                ..valid.clone()
+            },
+            StreamParams {
+                env: [("LANG".into(), "nul\0".into())].into(),
+                ..valid.clone()
+            },
+        ] {
+            assert!(profile.validate_request(&invalid).is_err());
+        }
+        let pipe = StreamProfile {
+            pty: false,
+            required: true,
+            allow_env: vec![],
+            ..profile
+        };
+        pipe.validate().unwrap();
+        let mut pipe_request = StreamParams {
+            size: None,
+            env: BTreeMap::new(),
+            ..valid
+        };
+        assert!(pipe.validate_request(&pipe_request).is_err());
+        pipe_request.cwd = None;
+        pipe.validate_request(&pipe_request).unwrap();
+    }
 
     #[test]
     fn decodes_status_request_with_id() {

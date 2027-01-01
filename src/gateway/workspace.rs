@@ -15,11 +15,18 @@ impl Runtime {
     ) -> anyhow::Result<T> {
         if session.recovery.is_some() {
             if let Err(err) = self.finish_tracked(session, outcome).await {
+                if self.target.owner_profiles.is_some() && result.is_ok() {
+                    return Err(err.context("owner cleanup remains pending"));
+                }
                 tracing::warn!(error = %err, "Gateway cleanup remains pending");
             }
         } else {
             drop(session);
             self.apply_post_session_cleanup(outcome).await;
+            anyhow::ensure!(
+                self.target.owner_profiles.is_none() || result.is_err(),
+                "missing owner recovery record"
+            );
         }
         result
     }

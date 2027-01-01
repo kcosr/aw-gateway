@@ -20,6 +20,7 @@ mod steps;
 mod target;
 mod validation;
 
+pub use crate::agent_control::StreamProfile;
 pub use access_tls_trust::TlsClientTrustMode;
 pub(crate) use agent::{
     ACCESS_FLOW_RELAY_NODE, AccessFlowRelayValidationMode, CompiledAccessFlowRelayConfig,
@@ -71,11 +72,13 @@ pub(crate) use validation::SERVICE_USER_TEMPLATE;
 pub use validation::parse_duration;
 use validation::*;
 pub(crate) use validation::{
-    canonical_number_string, default_control_socket_host_dir, validate_name, validate_passwd_scalar,
+    canonical_number_string, default_control_socket_host_dir, validate_env_key, validate_name,
+    validate_passwd_scalar,
 };
 
 pub const GATEWAY_SCHEMA_VERSION: &str = "1";
 pub const AGENT_SCHEMA_VERSION: &str = "1";
+pub(crate) const CONTAINER_OWNER_PROFILES_LABEL: &str = "io.aw-gateway.owner-profiles.v1";
 pub const BOOTSTRAP_SCHEMA_VERSION: &str = "2";
 pub(crate) const CONTAINER_CORE_SERVICES_LABEL: &str = "io.aw-gateway.core-services.v1";
 pub(crate) const CONTAINER_NETWORK_LABEL: &str = "io.aw-gateway.network-enabled";
@@ -361,8 +364,15 @@ impl GatewayConfig {
                 anyhow::bail!("launch name \"show\" is reserved for launch show");
             }
             launch.validate_partial(name)?;
-            self.resolve_effective_launch(name, launch, targets)
+            let launch = self
+                .resolve_effective_launch(name, launch, targets)
                 .with_context(|| format!("validate effective launch {name:?}"))?;
+            anyhow::ensure!(
+                !targets
+                    .get(&launch.target)
+                    .is_some_and(|t| t.owner_profiles.is_some()),
+                "launch {name:?} cannot use an exclusive owner target"
+            );
         }
         Ok(())
     }

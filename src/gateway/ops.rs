@@ -374,6 +374,7 @@ pub(super) async fn execute_operation(
             let runtime =
                 Runtime::from_config(cfg, target.as_deref(), session_id, true, None, context)
                     .await?;
+            runtime.require_ordinary_target()?;
             let runner = OperationRunner::run_command(runtime, options, cwd, command);
             Ok(Reply::Run(execute_runner(runner, cancel).await?))
         }

@@ -133,7 +133,12 @@ impl Runtime {
     }
 
     pub(super) fn control_token_path(&self) -> PathBuf {
-        self.paths.container_state_dir.join("control.token")
+        self.paths
+            .control_sockets
+            .owner_dir
+            .as_ref()
+            .unwrap_or(&self.paths.container_state_dir)
+            .join("control.token")
     }
 
     pub(super) fn ensure_control_token(&self) -> anyhow::Result<String> {

@@ -99,7 +99,12 @@ pub(super) fn check(cfg: &GatewayConfig, target: &str) -> Result<()> {
         host_steps,
         container_bootstrap_steps,
         container_agent,
+        owner_profiles,
     } = cfg.effective_target(target)?;
+    ensure!(
+        owner_profiles.is_none(),
+        "owner targets cannot be exported as build profiles"
+    );
     let pinned = image
         .rsplit_once("@sha256:")
         .is_some_and(|(_, digest)| digest.len() == 64 && lower_hex(digest));

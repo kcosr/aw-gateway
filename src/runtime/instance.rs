@@ -1,10 +1,7 @@
 //! Separate create and attach steps for a guest with one durable owner.
-use super::{
-    ContainerExecSpec, ContainerRunSpec, ContainerRuntime, RunRejected, apply_command_env,
-};
+use super::{ContainerRunSpec, ContainerRuntime, RunRejected, apply_command_env};
 use anyhow::{Context, ensure};
 use std::process::Stdio;
-use tokio::process::Child;
 
 impl ContainerRuntime {
     /// Create a stopped guest and return its full ID. `RunRejected` means that
@@ -47,7 +44,11 @@ impl ContainerRuntime {
 
     /// Attach plain pipes. The child leads its own process group because
     /// rootless Podman can leave a helper holding these pipes after a kill.
-    pub(crate) async fn spawn_exec(&self, spec: &ContainerExecSpec) -> anyhow::Result<Child> {
+    #[cfg(feature = "peer")]
+    pub(crate) async fn spawn_exec(
+        &self,
+        spec: &super::ContainerExecSpec,
+    ) -> anyhow::Result<tokio::process::Child> {
         let mut command = self.async_command().await?;
         apply_command_env(&mut command, self.exec_env(spec));
         command

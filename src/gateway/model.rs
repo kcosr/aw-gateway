@@ -204,6 +204,8 @@ pub(super) enum TargetBackend {
     Container {
         #[serde(flatten)]
         choices: Option<Box<ContainerChoices>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_profiles_sha256: Option<BTreeMap<String, String>>,
         access: String,
         container: String,
     },

@@ -48,7 +48,8 @@ help
   selected file and prints `ok` on success.
 - `targets` lists configured targets without starting or inspecting guests.
   Use `targets --json` to see resource choices (`vars`), their bindings
-  (`resource_vars`) and defaults (`resources`) where configured.
+  (`resource_vars`) and defaults (`resources`) where configured. For local
+  [owner targets](owner.md), it also reports `owner_profiles_sha256`.
 - `show-default` shows the effective default. `set-default` saves a per-user
   container selection. An exact target name wins, followed by a unique
   matching configured image. Image matching ignores a leading `localhost/`
@@ -124,10 +125,15 @@ result reports the container removal outcome.
 ```text
 run [--session-id ID] [target] [--cwd DIR] -- <command> [args...]
 shell [--session-id ID] [target] [--cwd DIR] [-- <shell-args>...]
+owner <target> --session-id ID
 launches [--json]
 launch show <name> [--json]
 launch <name> [--session-id ID] [--var key=value]... [-- <args...>]
 ```
+
+`owner` starts a dedicated ephemeral Linux Podman container and prints a
+single JSON line identifying its local endpoint. Use it from a controller
+with piped stdin and stdout. See the [owner protocol](owner.md).
 
 `run` requires a command after `--`. `shell` opens the container's
 `identity.session_shell` via runtime exec on the local CLI. `--cwd`

@@ -22,6 +22,7 @@ pub(crate) const DEFAULT_EPHEMERAL_NAME_PATTERN: &str = "{image_slug}-{session_i
 mod container_ssh;
 mod idle_cleanup;
 mod local_ssh;
+mod owner;
 
 use container_ssh::overlay_target_container_ssh;
 pub use container_ssh::{
@@ -366,6 +367,8 @@ pub struct TargetConfigInput {
     #[serde(default)]
     pub container_bootstrap_steps: Vec<RawContainerBootstrapStep>,
     pub container_agent: Option<ContainerAgentConfigInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_profiles: Option<BTreeMap<String, super::StreamProfile>>,
 }
 
 impl TargetConfigInput {
@@ -465,6 +468,11 @@ impl TargetConfigInput {
         }
         if let Some(container_home) = &later.container_home {
             self.container_home = Some(container_home.clone());
+        }
+        if let Some(profiles) = &later.owner_profiles {
+            // Profiles are an indivisible grant. Replacing one set cannot keep
+            // an inherited command or a broader inherited environment.
+            self.owner_profiles = Some(profiles.clone());
         }
         self.container_env.extend(later.container_env.clone());
         self.session_env.extend(later.session_env.clone());
@@ -631,6 +639,10 @@ impl TargetConfigInput {
         let empty = BTreeMap::new();
         let vars = self.vars.as_ref().unwrap_or(&empty);
         validate_declarations(target_name, vars)?;
+        if let Some(profiles) = &self.owner_profiles {
+            owner::validate_profiles(profiles, kind)
+                .with_context(|| format!("target {target_name:?} owner_profiles"))?;
+        }
         if let Some(resources) = &self.resources {
             resources
                 .validate_partial(kind, vars)
@@ -829,6 +841,7 @@ impl TargetConfigInput {
             host_steps,
             container_bootstrap_steps,
             container_agent,
+            owner_profiles: self.owner_profiles,
         })
     }
 }
@@ -874,6 +887,8 @@ pub struct TargetConfig {
     pub host_steps: Vec<HostStep>,
     pub container_bootstrap_steps: Vec<ContainerBootstrapStep>,
     pub container_agent: ContainerAgentConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_profiles: Option<BTreeMap<String, super::StreamProfile>>,
 }
 
 impl TargetConfig {
@@ -1117,6 +1132,8 @@ impl TargetConfig {
             }
         }
         self.container_agent.validate_gateway()?;
+        self.validate_owner()
+            .with_context(|| format!("target {target_name:?}"))?;
         self.container_ssh.validate()?;
         if self.preserve_sshd_core_limit() {
             let sshd = self
@@ -1130,7 +1147,7 @@ impl TargetConfig {
             sshd.validate_core_limit()?;
         }
         if self.access.method == TargetAccessMethod::RuntimeExec {
-            if self.container_agent.needs_identity_token() {
+            if self.owner_profiles.is_none() && self.container_agent.needs_identity_token() {
                 anyhow::bail!(
                     "target {target_name:?} access.method = \"runtime_exec\" does not support container_agent deployment identity bearer consumers"
                 );

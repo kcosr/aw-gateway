@@ -90,7 +90,7 @@ impl Runtime {
         Ok(response)
     }
 
-    async fn send_typed_agent_request<T: DeserializeOwned>(
+    pub(super) async fn send_typed_agent_request<T: DeserializeOwned>(
         &self,
         request: &ControlEnvelope,
         timeout_message: &'static str,
@@ -98,6 +98,15 @@ impl Runtime {
         tokio::time::timeout(Duration::from_secs(5), async {
             self.validate_agent_socket().await?;
             let mut stream = UnixStream::connect(self.agent_socket()).await?;
+            if self.target.owner_profiles.is_some() {
+                let instance = self
+                    .container_runtime
+                    .inspect(&self.identity.container_name)
+                    .await?
+                    .context("owner container is absent")?;
+                self.validate_labels(&instance)?;
+                super::owner::verify_agent(&stream, instance.state.pid)?;
+            }
             let mut payload = serde_json::to_vec(&request)?;
             payload.push(b'\n');
             stream.write_all(&payload).await?;
@@ -168,7 +177,9 @@ impl Runtime {
     }
 }
 
-async fn read_agent_response(reader: &mut BufReader<UnixStream>) -> anyhow::Result<String> {
+pub(super) async fn read_agent_response(
+    reader: &mut BufReader<UnixStream>,
+) -> anyhow::Result<String> {
     let mut line = Vec::new();
     loop {
         let available = reader.fill_buf().await?;

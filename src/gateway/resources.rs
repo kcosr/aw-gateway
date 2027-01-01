@@ -225,7 +225,10 @@ impl Runtime {
     /// satisfied by a running or stopped instance.
     pub(super) async fn admit_container(&self) -> Result<Option<Admission>> {
         let policy = self.target.resources.as_ref();
-        if policy.is_none() && self.target.network_enabled.is_none() && self.core_services.is_none()
+        if policy.is_none()
+            && self.target.network_enabled.is_none()
+            && self.core_services.is_none()
+            && self.target.owner_profiles.is_none()
         {
             return Ok(None);
         }
@@ -233,6 +236,12 @@ impl Runtime {
         let inspected = engine
             .inspect_instance(&self.identity.container_name)
             .await?;
+        // An owner always creates a new instance under the lifecycle lock.
+        // Recheck absence after host preparation through Admission::recheck.
+        ensure!(
+            self.target.owner_profiles.is_none() || inspected.is_none(),
+            "owner requires a fresh container. Remove or reconcile the existing session first"
+        );
         let plan = super::readiness_plan(inspected)?;
         let running = matches!(&plan, ContainerReadinessPlan::ReuseRunning(_));
         let supplied = self.local_resource_vars.as_ref();

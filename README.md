@@ -16,6 +16,10 @@ the host CLI for [ephemeral builds on Modal](docs/guides/modal.md).
 The runtime provides isolation. Review the host commands, mounts,
 network access and credentials in a configuration before using it.
 
+For a local controller that needs a warm worker, configure an
+[exclusive workspace owner](docs/owner.md) on Linux Podman. You can add
+interactive terminals later without changing the worker's profile.
+
 [Documentation](docs/README.md) · [Command line](docs/cli.md) ·
 [Configuration](docs/configuration.md) · [Changelog](CHANGELOG.md)
 

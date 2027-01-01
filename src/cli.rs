@@ -33,6 +33,8 @@ pub enum GatewayCommand {
     Connect(ConnectArgs),
     /// Start or reuse a target. For a Modal session use --json to capture the ID.
     Up(UpArgs),
+    /// Own one fresh container and serve its configured process profiles on a local socket.
+    Owner(OwnerArgs),
     /// Run argv after --. A Modal target requires an existing --session-id.
     Run(RunArgs),
     /// Copy a file or tree between the host and TARGET:/absolute/path.
@@ -209,6 +211,13 @@ pub struct UpArgs {
 pub struct TargetsArgs {
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct OwnerArgs {
+    pub target: String,
+    #[arg(long)]
+    pub session_id: String,
 }
 
 #[derive(Debug, Args)]

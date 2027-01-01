@@ -511,7 +511,7 @@ fn validate_image_digest(field: &str, value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_env_key(value: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_env_key(value: &str) -> anyhow::Result<()> {
     if value.is_empty()
         || !value
             .chars()

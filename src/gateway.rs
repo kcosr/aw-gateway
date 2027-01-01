@@ -72,6 +72,7 @@ mod listener;
 mod modal;
 mod model;
 mod ops;
+mod owner;
 #[cfg(feature = "peer")]
 mod peer;
 mod published_port;
@@ -213,6 +214,19 @@ pub async fn run_with_context(args: GatewayArgs, context: RuntimeContext) -> any
             },
             up.json,
         ),
+        Some(GatewayCommand::Owner(owner)) => {
+            let runtime = Runtime::from_config(
+                cfg?,
+                Some(&owner.target),
+                Some(owner.session_id),
+                false,
+                None,
+                context,
+            )
+            .await?;
+            let outcome = execution::run_owner(runtime).await?;
+            exit_with_execution_outcome(outcome)
+        }
         Some(GatewayCommand::Run(run)) => (GatewayOperation::from_run_args(run)?, false),
         Some(GatewayCommand::Cp(args)) => {
             let code = copy::run(cfg?, context, args).await?;
@@ -333,7 +347,7 @@ fn gateway_console(cfg: Option<&GatewayConfig>, command: Option<&GatewayCommand>
     }
     let stream = match command {
         Some(GatewayCommand::Connect(_)) => return Console::Stderr,
-        Some(GatewayCommand::Cp(_)) => return Console::Disabled,
+        Some(GatewayCommand::Cp(_) | GatewayCommand::Owner(_)) => return Console::Disabled,
         Some(GatewayCommand::Run(run)) => run
             .target
             .as_ref()
@@ -1266,6 +1280,9 @@ fn target_entries(
                             resources: policy.public_resources(),
                         })
                     }),
+                owner_profiles_sha256: (origin == Origin::LocalCli)
+                    .then(|| target.owner_profile_digests())
+                    .flatten(),
                 access: target.access.method.as_str().into(),
                 container: target_container_display(&target, context)?,
             },
@@ -1379,6 +1396,8 @@ struct RuntimePaths {
 
 #[derive(Debug, Clone)]
 struct ControlSocketPaths {
+    // In owner mode the host-only directory encloses the mounted child.
+    owner_dir: Option<PathBuf>,
     host_dir: PathBuf,
     container_dir: PathBuf,
     host_agent_socket: PathBuf,
@@ -1723,7 +1742,16 @@ impl Runtime {
         Ok(runtime)
     }
 
+    fn require_ordinary_target(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.target.owner_profiles.is_none(),
+            "exclusive owner target requires the local owner command"
+        );
+        Ok(())
+    }
+
     async fn ensure_ready(&self) -> anyhow::Result<ReadyStatus> {
+        self.require_ordinary_target()?;
         let _lock = self.acquire_lifecycle_lock().await?;
         let admission = self.admit_container().await?;
         self.ensure_ready_locked(None, None, admission).await
@@ -1746,9 +1774,24 @@ impl Runtime {
         cancel: Option<&CancellationToken>,
         upload: Option<&Path>,
     ) -> anyhow::Result<(session::SessionGuard, anyhow::Result<ReadyStatus>)> {
+        self.require_ordinary_target()?;
+        self.start_session(kind, launch_marker, cancel, upload)
+            .await
+    }
+
+    async fn start_session(
+        &self,
+        kind: &str,
+        launch_marker: bool,
+        cancel: Option<&CancellationToken>,
+        upload: Option<&Path>,
+    ) -> anyhow::Result<(session::SessionGuard, anyhow::Result<ReadyStatus>)> {
         let _lock = self.acquire_lifecycle_lock().await?;
         copy::check_retention(self, upload, false).await?;
         let admission = self.admit_container().await?;
+        if self.target.owner_profiles.is_some() {
+            self.prepare_owner_state()?;
+        }
         let mut session = self
             .create_session_marker_async(kind, launch_marker)
             .await?;
@@ -1829,7 +1872,9 @@ impl Runtime {
                 selection.verify(&inspect)?;
             }
             self.validate_exposure_manifest(&inspect, &prepared_inputs)?;
-            self.sweep_stale_cancel_markers().await;
+            if self.target.owner_profiles.is_none() {
+                self.sweep_stale_cancel_markers().await;
+            }
             let container_pid = inspect.state.pid.map(|pid| pid.to_string());
             self.run_lifecycle_phase(LifecyclePhase::PostStartHost, container_pid.as_deref())
                 .await?;

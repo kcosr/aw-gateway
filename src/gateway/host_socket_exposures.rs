@@ -119,12 +119,16 @@ impl Runtime {
         loop {
             let mut failed = None;
             for (flag, description) in [("-S", "a Unix socket"), ("-w", "accessible")] {
+                let mut env = BTreeMap::new();
+                if self.target.owner_profiles.is_some() {
+                    self.apply_sensitive_exec_env_overrides(&mut env);
+                }
                 let spec = crate::runtime::ContainerExecSpec {
                     stdin_tty: false,
                     stdout_tty: false,
                     user: exposure.readiness_user.clone(),
                     cwd: None,
-                    env: BTreeMap::new(),
+                    env,
                     container_name: self.identity.container_name.clone(),
                     command: vec![
                         "/bin/test".into(),

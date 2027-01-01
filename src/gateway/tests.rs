@@ -426,6 +426,7 @@ fn test_control_socket_paths(base: &Path) -> ControlSocketPaths {
     let host_dir = base.join("runtime-sockets");
     let container_dir = PathBuf::from("/run/aw-gateway");
     ControlSocketPaths {
+        owner_dir: None,
         host_agent_socket: host_dir.join("agent.sock"),
         host_ssh_socket: host_dir.join("ssh.sock"),
         container_agent_socket: container_dir.join("agent.sock"),
@@ -7008,6 +7009,35 @@ fn prepare_control_socket_dir_rejects_symlink_and_non_private_existing_dir() {
         .mode()
         & 0o777;
     assert_eq!(mode, 0o755);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn owner_cleanup_unlinks_guest_debris_without_following_links_or_removing_parents() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = test_runtime(&dir, dir.path().join("runtime"), |_| {});
+    let root = dir.path().join("control/session");
+    let mount = root.join("g");
+    runtime.paths.control_sockets.owner_dir = Some(root.clone());
+    runtime.paths.control_sockets.host_dir = mount.clone();
+    crate::fileutil::ensure_private_dir(&root).unwrap();
+    runtime.prepare_control_socket_dir().unwrap();
+    let sibling = dir.path().join("control/keep");
+    std::fs::write(&sibling, "preserve").unwrap();
+    std::fs::create_dir(mount.join("agent.sock")).unwrap();
+    symlink(&sibling, mount.join("agent.sock/link")).unwrap();
+
+    // Refuse to recursively remove pre-existing contents without provenance.
+    runtime.cleanup_control_socket_dir();
+    assert!(mount.join("agent.sock/link").is_symlink());
+    runtime.ensure_control_token().unwrap();
+    assert_eq!(runtime.control_token_path(), root.join("control.token"));
+    assert_eq!(runtime.session_marker_dir(), root.join("sessions"));
+    std::fs::write(root.join("owner.sock"), "").unwrap();
+    runtime.cleanup_control_socket_dir();
+    assert!(!root.exists());
+    assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "preserve");
 }
 
 #[test]
