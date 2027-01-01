@@ -120,7 +120,12 @@ stop_when_idle = false
             f.path("work")
         ),
     );
-    let mut command = f.command_at(&gateway, &["http"]);
+    // Listener context belongs to logging. Workspace requests have their own context.
+    f.change(
+        &format!("{:?}", f.path("logs")),
+        &format!("{:?}", f.path("logs/{context.tenant}")),
+    );
+    let mut command = f.command_at(&gateway, &["--context", "tenant=ops", "http"]);
     command
         .env("AW_GATEWAY_FIXTURE_ROOT", f.path(""))
         .env("AW_GATEWAY_FIXTURE_RUNTIME", "podman");
@@ -147,4 +152,5 @@ stop_when_idle = false
     server.kill().await.unwrap();
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     assert!(f.path("container").is_file());
+    assert!(f.path("logs/ops").is_dir());
 }

@@ -40,6 +40,7 @@ use store::Store;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const MAX_OPS: usize = 256;
 const SESSION_PAGE: usize = 128;
 const RECEIPT_TIME: u64 = 24 * 60 * 60;
@@ -807,32 +808,46 @@ pub(super) async fn serve(cfg: GatewayConfig) -> Result<()> {
     let owner = Owner::open(cfg, settings, &UserContext::current()?.state_dir())?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let listener = tokio::net::TcpListener::bind(owner.settings.listen).await?;
-    let tls = owner
-        .settings
-        .tls
-        .as_ref()
-        .map(|tls| (tls.cert_chain.as_path(), tls.private_key.as_path()));
-    owner.sweep(false);
     let stop = CancellationToken::new();
-    let router = web::routes(owner.clone())?;
-    let worker = tokio::spawn(owner.clone().supervise(stop.clone()));
-    let workspaces = owner.workspaces.clone();
-    let closing = stop.clone();
-    let drain = tokio::spawn(async move {
-        closing.cancelled().await;
-        workspaces.shutdown().await;
-    });
     let shutdown = stop.clone();
     let signal = tokio::spawn(async move {
         tokio::select! { _=term.recv()=>(), _=tokio::signal::ctrl_c()=>() }
         shutdown.cancel();
     });
-    let result = net::serve(listener, router, tls, stop.clone()).await;
+    let result = serve_listener(owner, listener, stop).await;
     signal.abort();
-    stop.cancel();
-    drain.await?;
-    tokio::time::timeout(Duration::from_secs(30), worker)
+    result
+}
+
+async fn serve_listener(
+    owner: Arc<Owner>,
+    listener: tokio::net::TcpListener,
+    stop: CancellationToken,
+) -> Result<()> {
+    let tls = owner
+        .settings
+        .tls
+        .as_ref()
+        .map(|tls| (tls.cert_chain.as_path(), tls.private_key.as_path()));
+    let router = web::routes(owner.clone())?;
+    owner.sweep(false);
+    let worker = tokio::spawn(owner.clone().supervise(stop.clone()));
+    let serve = async {
+        let result = net::serve(listener, router, tls, stop.clone()).await;
+        stop.cancel();
+        result
+    };
+    let drain = async {
+        stop.cancelled().await;
+        tokio::time::timeout(SHUTDOWN_GRACE, async {
+            let (_, result) = tokio::join!(owner.workspaces.shutdown(), worker);
+            result
+        })
         .await
-        .context("cleanup pending, restart to finish recovery")??;
+        .context("cleanup pending, run reconcile for workspaces and restart for builds")?
+        .context("build supervisor failed")
+    };
+    let (result, cleanup) = tokio::join!(serve, drain);
+    cleanup?;
     result
 }

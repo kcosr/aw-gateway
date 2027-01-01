@@ -113,24 +113,19 @@ async fn serve() -> Result<()> {
     );
     let address = settings.listen;
     let owner = Owner::open(cfg, settings, &UserContext::current()?.state_dir())?;
-    owner.sweep(false);
     let listener = tokio::net::TcpListener::bind(address).await?;
     let stop = CancellationToken::new();
-    let worker = tokio::spawn(owner.clone().supervise(stop.clone()));
     let addr = listener.local_addr()?.to_string();
     let file = PathBuf::from(std::env::var("PEER_ADDR_FILE")?);
     std::fs::write(file.with_extension("tmp"), addr)?;
     std::fs::rename(file.with_extension("tmp"), file)?;
-    axum::serve(listener, web::routes(owner).unwrap())
-        .with_graceful_shutdown(async {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-            term.recv().await;
-        })
-        .await?;
-    stop.cancel();
-    tokio::time::timeout(Duration::from_secs(20), worker).await??;
-    Ok(())
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let signal = stop.clone();
+    tokio::spawn(async move {
+        term.recv().await;
+        signal.cancel();
+    });
+    serve_listener(owner, listener, stop).await
 }
 
 fn busy(id: &str) -> Session {
@@ -200,6 +195,23 @@ fn result_save_failure_never_acknowledges_an_upload() {
 }
 
 fn unified_listener(root: &Path) -> Arc<Owner> {
+    let runtime = root.join("runtime");
+    let user = UserContext::current().unwrap();
+    let row = |name: &str| {
+        json!({
+            "Names": [name], "Image": format!("ubuntu/{name}"), "State": "running",
+            "Labels": {
+                "io.aw-gateway.gateway":"true", "io.aw-gateway.user":user.user,
+                "io.aw-gateway.uid":user.uid.to_string(), "io.aw-gateway.target":name,
+                "io.aw-gateway.container_id":name
+            }
+        })
+    };
+    let rows = json!([row("shared"), row("private")]);
+    crate::test_support::write_executable_fixture(
+        &runtime,
+        format!("#!/bin/sh\n[ \"$1\" = ps ] || exit 2\ncat <<'JSON'\n{rows}\nJSON\n"),
+    );
     let path = root.join("gateway.toml");
     let digest = |s: &str| {
         use sha2::{Digest, Sha256};
@@ -211,6 +223,9 @@ fn unified_listener(root: &Path) -> Arc<Owner> {
             r#"
 schema_version = "1"
 default_target = "private"
+[runtime]
+type = "podman"
+program = {runtime:?}
 [targets.private]
 image = "ubuntu/private"
 mode = "fixed"
@@ -289,6 +304,16 @@ async fn workspace_actions_and_discovery_share_one_per_caller_policy() {
             "{body}"
         );
     }
+    let (_, listed) = request("GET", targets, view).await;
+    let targets_json: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(targets_json["data"][0]["target"], "shared");
+    assert_eq!(targets_json["data"][0]["default"], true);
+    let (code, inventory) = request("GET", "/api/v2/workspaces/status/all", view).await;
+    assert_eq!(code, 200, "{inventory}");
+    assert!(!inventory.contains("private"), "{inventory}");
+    let entries: Value = serde_json::from_str(&inventory).unwrap();
+    assert_eq!(entries["data"].as_array().unwrap().len(), 1);
+    assert_eq!(entries["data"][0]["target"], "shared");
     let (_, other) = request("GET", targets, &["second-key"]).await;
     assert!(other.contains("private") && !other.contains("shared"));
     assert_eq!(

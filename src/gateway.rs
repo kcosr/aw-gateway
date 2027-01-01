@@ -256,7 +256,6 @@ pub async fn run_with_context(args: GatewayArgs, context: RuntimeContext) -> any
             (GatewayOperation::from_targets_args(targets), json)
         }
         Some(GatewayCommand::Http) => {
-            anyhow::ensure!(context.is_empty(), "the peer listener accepts no context");
             return peer::serve(cfg?).await;
         }
         Some(GatewayCommand::Logs { .. } | GatewayCommand::Cancel(_)) => {

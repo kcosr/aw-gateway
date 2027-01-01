@@ -21,7 +21,7 @@ fn write_fake_runtime(path: &std::path::Path, script: &str) {
     crate::test_support::write_executable_fixture(path, script);
 }
 
-fn fake_running_runtime_script(log: &std::path::Path) -> String {
+pub(in crate::gateway) fn fake_running_runtime_script(log: &std::path::Path) -> String {
     let user = UserContext::current().unwrap();
     format!(
         r#"#!/bin/sh
@@ -203,7 +203,10 @@ exit 0
     )
 }
 
-fn http_operation_config(dir: &tempfile::TempDir, fake_runtime: &std::path::Path) -> PathBuf {
+pub(in crate::gateway) fn http_operation_config(
+    dir: &tempfile::TempDir,
+    fake_runtime: &std::path::Path,
+) -> PathBuf {
     let config = dir.path().join("gateway.toml");
     std::fs::write(
             &config,
@@ -573,7 +576,7 @@ async fn serve_drop_probe() -> (
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        super::super::peer::serve_test_listener(listener, app).await;
     });
     (addr, rx, handle)
 }
@@ -1187,16 +1190,139 @@ async fn run_wait_completion_preserves_status_codes_after_spawn() {
 }
 
 #[tokio::test]
+async fn shutdown_rejects_late_waits_and_terminals() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("runtime");
+    let log = dir.path().join("runtime.log");
+    write_fake_runtime(&runtime, &fake_running_runtime_script(&log));
+    let cfg = GatewayConfig::load(&http_operation_config(&dir, &runtime)).unwrap();
+    let state = test_state(cfg, &["run"]);
+    let app = router(state.clone());
+    state.workspaces.shutdown().await;
+
+    for body in [
+        r#"{"command":["run-wait"],"mode":"wait"}"#,
+        r#"{"command":["sh"],"mode":"pty","terminal":{"cols":80,"rows":24}}"#,
+    ] {
+        let (status, response) = post_json(app.clone(), "/api/v2/workspaces/run", body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+    }
+    assert!(!log.exists());
+    assert!(state.workspaces.cancel_waits.is_cancelled());
+    assert!(state.workspaces.closing.is_cancelled());
+}
+
+#[tokio::test]
+async fn full_wait_capacity_leaves_room_for_management_and_bounds_websockets() {
+    let cfg = toml::from_str(crate::gateway::DEFAULT_GATEWAY_CONFIG).unwrap();
+    let state = test_state(cfg, &["run", "targets"]);
+    let ws = state.workspaces.clone();
+    let app = router(state);
+    let holds: Vec<_> = (0..32)
+        .map(|_| ws.executions.acquire(&ws.closing).unwrap())
+        .collect();
+    let (status, body) = post_json(
+        app.clone(),
+        "/api/v2/workspaces/run",
+        r#"{"command":["sleep","1"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"], "capacity");
+    assert_eq!(
+        get_json(app, "/api/v2/workspaces/targets").await.0,
+        StatusCode::OK
+    );
+    drop(holds);
+    for slots in [&ws.sockets, &ws.terminals] {
+        let held: Vec<_> = (0..64)
+            .map(|_| slots.acquire(&ws.closing).unwrap())
+            .collect();
+        assert_eq!(
+            slots.acquire(&ws.closing).unwrap_err().status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        drop(held);
+        assert!(slots.acquire(&ws.closing).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn late_pty_preparation_is_cleaned_up_without_issuing_a_ticket() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("runtime");
+    let log = dir.path().join("runtime.log");
+    write_fake_runtime(&runtime, &fake_running_runtime_script(&log));
+    let cfg = GatewayConfig::load(&http_operation_config(&dir, &runtime)).unwrap();
+    let ws = Workspaces::default();
+    let preparing = ws.prepare_pty(
+        ContainerPtySize {
+            cols: 80,
+            rows: 24,
+            pixel_height: 0,
+            pixel_width: 0,
+        },
+        async {
+            ws.closing.cancelled().await;
+            prepare_run_execution_with_config(
+                cfg,
+                Some("default".into()),
+                None,
+                None,
+                vec!["sh".into()],
+                RuntimeContext::empty(),
+            )
+            .await
+        },
+    );
+    let (response, _) = tokio::join!(biased; preparing, ws.shutdown());
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(ws.leases.lock().await.is_empty());
+    assert!(!log.exists());
+}
+
+#[tokio::test]
+async fn client_loss_during_remove_still_drains_runtime_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = dir.path().join("runtime");
+    let log = dir.path().join("runtime.log");
+    let paused = dir.path().join("paused");
+    let resume = dir.path().join("resume");
+    let script = fake_running_runtime_script(&log).replace(
+        "  stop)\n",
+        &format!(
+            "  stop)\n    touch {paused:?}\n    while [ -f {paused:?} ] && [ ! -f {resume:?} ]; do sleep 0.02; done\n"
+        ),
+    );
+    write_fake_runtime(&runtime, &script);
+    let cfg = GatewayConfig::load(&http_operation_config(&dir, &runtime)).unwrap();
+    let state = test_state(cfg, &["remove"]);
+    let ws = state.workspaces.clone();
+    let request = tokio::spawn(post_json(router(state), "/api/v2/workspaces/remove", "{}"));
+    wait_for_path(&paused).await;
+    request.abort();
+    let _ = request.await;
+    let closing = ws.closing.clone();
+    let shutdown = tokio::spawn(async move { ws.shutdown().await });
+    closing.cancelled().await;
+    assert!(!shutdown.is_finished());
+    std::fs::write(resume, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), shutdown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(log.with_extension("removed").exists());
+}
+
+#[tokio::test(start_paused = true)]
 async fn wait_shutdown_cancels_active_waits_after_grace() {
-    let shutdown = WaitShutdown::default();
-    let (token, active) = shutdown.register();
-
-    let shutdown_task = tokio::spawn(async move {
-        shutdown
-            .cancel_active_after_grace(Duration::from_millis(10), Duration::from_millis(500))
-            .await;
-    });
-
+    let ws = Workspaces::default();
+    let active = ws.executions.acquire(&ws.closing).unwrap();
+    let token = ws.cancel_waits.child_token();
+    let shutdown_task = tokio::spawn(async move { ws.shutdown().await });
+    tokio::task::yield_now().await;
+    assert!(!token.is_cancelled());
+    tokio::time::advance(WAIT_SHUTDOWN_GRACE).await;
     tokio::time::timeout(Duration::from_secs(1), token.cancelled())
         .await
         .expect("shutdown did not cancel active wait token");

@@ -77,6 +77,9 @@ printf 'Authorization: Bearer %s\n' "$(cat viewer.key)" |
 
 Press Ctrl+C to stop. Restart after configuration changes. Plan for any
 managed builds to finish and collect their files before a restart.
+If your log directory uses a context value, pass it at startup, for
+example with `aw-gateway --context tenant=ops http`. Each workspace
+request still supplies its own context.
 
 ## Authentication and permissions
 
@@ -103,11 +106,37 @@ stable because the service tracks sessions by caller name and session ID.
   session quotas and deadlines apply to managed builds. Workspace commands
   follow the target’s normal runtime limits and [cleanup policy](lifecycle.md).
 
+Each Gateway state directory supports one listener. If separate ports
+previously distinguished viewers and operators, give them separate callers
+on one listener. HTTP grants only govern HTTP requests. The Gateway account
+can also manage containers through the CLI and enabled SSH actions. Keep
+restricted SSH users on a separate account from a build service.
+
 When upgrading, replace the old `[http.auth]` and `enabled_actions` fields
 with caller grants. Move workspace requests from `/api/v1/` to
 `/api/v2/workspaces/` and read the [updated errors](#errors).
 Build session URLs stay under `/api/v2/sessions`. One standard binary
 handles both. Remove `--features peer` from build scripts.
+
+## Capacity and shutdown
+
+The listener accepts 64 simultaneous HTTP connections. Up to 32 workspace
+execution requests may wait for results, prepare terminals or submit
+detached commands at once. This leaves room for management requests while
+commands run. Up to 64 workspace queries and lifecycle operations may run
+at once, including work finishing after a client disconnects.
+
+The listener also allows up to 64 prepared or active terminals in total
+and 64 WebSockets, including connections waiting for authentication.
+These limits apply across callers. When an operation or WebSocket limit
+is reached, the server returns HTTP 429. Retry after another operation
+finishes. When all 64 HTTP connections are busy, new connections queue.
+
+On shutdown Gateway refuses new workspace operations, cancels terminals
+and gives waited commands two seconds to finish before cancelling them.
+It allows up to 30 seconds for cleanup, including in-progress stops and
+removals. If this times out, check workspace state with `status` and
+`reconcile` and restart the listener to finish managed build recovery.
 
 ## Routes
 
@@ -361,7 +390,9 @@ Read `error` for the machine-readable code. Workspace handlers also return a mes
 | 401 | `unauthorized` |
 | 403 | `disabled_action` |
 | 404 | `not_found` |
+| 429 | `capacity` |
 | 500 | `operation_failed` |
+| 503 | `unavailable` |
 
 An authentication failure returns `{"error":"unauthorized"}`.
 For internal failures, consult the server logs for details. Handle HTTP
