@@ -3,7 +3,7 @@
 use super::{net, web};
 use crate::{
     cli::{GatewayCommand, LaunchCommand},
-    config::GatewayConfig,
+    config::{GatewayConfig, PeerBackend},
     context::RuntimeContext,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -109,7 +109,27 @@ struct Session<'a> {
     cfg: &'a GatewayConfig,
     target: &'a str,
     profile: &'a str,
+    backend: PeerBackend,
     path: String,
+}
+
+/// What opens a session: the profile, and the backend this target is configured for.
+fn opening(profile: &str, backend: PeerBackend) -> Value {
+    json!({"profile":profile,"backend":backend})
+}
+
+/// Check where the server says the session runs before anything is sent to it.
+/// A view that does not say is refused.
+fn agreed(view: &Value, expected: PeerBackend) -> Result<()> {
+    let actual = view["backend"]
+        .as_str()
+        .context("the peer did not say where this session runs")?;
+    ensure!(
+        actual == expected.as_str(),
+        "the peer runs this session on {actual:?}, but this target is configured for {:?}. Nothing was sent.",
+        expected.as_str()
+    );
+    Ok(())
 }
 
 async fn response_json(response: Response) -> Result<Value> {
@@ -135,6 +155,7 @@ impl<'a> Session<'a> {
             cfg,
             target,
             profile,
+            backend: peer.backend,
             path: format!("/api/v2/sessions/{}", id(sid)?),
         })
     }
@@ -170,6 +191,8 @@ impl<'a> Session<'a> {
             None => crate::random::random_hex(16)?,
         };
         let view = self.view().await?;
+        // Commands and copies start here. Status and stop stay possible either way.
+        agreed(&view, self.backend)?;
         ensure!(
             view["state"] == "ready",
             "session is not ready for new work"
@@ -194,12 +217,14 @@ impl<'a> Session<'a> {
 
     async fn open(&self) -> Result<Value> {
         let mut view = self
-            .json(Method::PUT, "", json!({"profile":self.profile}))
+            .json(Method::PUT, "", opening(self.profile, self.backend))
             .await?;
+        agreed(&view, self.backend)?;
         while view["state"] == "starting" {
             tokio::time::sleep(Duration::from_millis(250)).await;
             view = self.view().await?;
         }
+        agreed(&view, self.backend)?;
         ensure!(
             view["state"] == "ready" || view["state"] == "busy",
             "peer session unavailable, check status for {}",
@@ -412,6 +437,12 @@ pub(in crate::gateway) async fn dispatch(
             let target = a.target.as_deref().context("missing peer")?;
             let session = Session::new(cfg, target, &sid)?;
             eprintln!("peer={target} session={sid}");
+            if session.backend != PeerBackend::default() {
+                eprintln!(
+                    "backend={}: files and commands for this session leave the peer's own host",
+                    session.backend.as_str()
+                );
+            }
             tokio::time::timeout(Duration::from_secs(90), session.open())
                 .await
                 .context("startup still unconfirmed, check the same session ID")??
@@ -464,4 +495,42 @@ pub(in crate::gateway) async fn dispatch(
     };
     println!("{result}");
     Ok(Some(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_with_the_configured_backend_and_refuses_a_server_that_runs_another() {
+        assert_eq!(
+            opening("checks", PeerBackend::Podman),
+            json!({"profile":"checks","backend":"podman"})
+        );
+        assert_eq!(
+            opening("checks", PeerBackend::Modal),
+            json!({"profile":"checks","backend":"modal"})
+        );
+        for (view, expected, agrees) in [
+            (json!({"state":"ready"}), PeerBackend::Podman, false),
+            (json!({"backend":"podman"}), PeerBackend::Podman, true),
+            (json!({"backend":"modal"}), PeerBackend::Modal, true),
+            (json!({"backend":"modal"}), PeerBackend::Podman, false),
+            (json!({"backend":"podman"}), PeerBackend::Modal, false),
+            (json!({"state":"ready"}), PeerBackend::Modal, false),
+            (json!({"backend":"Modal"}), PeerBackend::Modal, false),
+            (json!({"backend":null}), PeerBackend::Podman, false),
+            (json!({"backend":["modal"]}), PeerBackend::Modal, false),
+        ] {
+            assert_eq!(
+                agreed(&view, expected).is_ok(),
+                agrees,
+                "{view} for {expected:?}"
+            );
+        }
+        let refusal = agreed(&json!({"backend":"modal"}), PeerBackend::Podman).unwrap_err();
+        assert!(
+            refusal.to_string().contains("\"modal\"") && refusal.to_string().contains("\"podman\"")
+        );
+    }
 }

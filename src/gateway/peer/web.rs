@@ -125,10 +125,21 @@ async fn profiles(State(owner): Service, Extension(caller): Caller) -> Reply<Jso
                 json!({"vars":super::super::variable_metadata(&launches[launch].vars)}),
             );
         }
-        out.insert(
-            name.clone(),
-            json!({"launches":allowed,"capabilities":profile.capabilities}),
-        );
+        let limits = owner.limits(&profile.target);
+        let mut description = json!({
+            "launches": allowed, "capabilities": profile.capabilities,
+            "backend": profile.backend, "network_enabled": false,
+            "max_lifetime_seconds": limits.lifetime.as_secs(),
+            "idle_timeout_seconds": limits.idle.as_secs(),
+            "command_timeout_seconds": limits.command.as_secs()
+        });
+        if let Some(target) = owner.cfg.modal_targets().get(&profile.target) {
+            let selection =
+                crate::gateway::ops::builder::select_resources(target, &Default::default())
+                    .map_err(|_| Error::Unavailable)?;
+            description["resources"] = json!(selection.resources);
+        }
+        out.insert(name.clone(), description);
     }
     Ok(Json(
         json!({"profiles":out,"max_sessions":settings.callers[&caller].max_sessions,
@@ -149,6 +160,8 @@ pub(super) async fn control<T: Send + 'static>(
 #[serde(deny_unknown_fields)]
 struct Open {
     profile: String,
+    #[serde(default)]
+    backend: crate::config::PeerBackend,
 }
 
 async fn create(
@@ -158,8 +171,8 @@ async fn create(
     body: Bytes,
 ) -> Reply<(StatusCode, Json<Value>)> {
     identifier(&sid)?;
-    let Open { profile } = serde_json::from_slice(&body).map_err(|_| Error::Bad)?;
-    let view = control(move || owner.create(&caller, &sid, &profile)).await?;
+    let Open { profile, backend } = serde_json::from_slice(&body).map_err(|_| Error::Bad)?;
+    let view = control(move || owner.create(&caller, &sid, &profile, backend)).await?;
     Ok((
         if view["state"] == "starting" {
             StatusCode::ACCEPTED

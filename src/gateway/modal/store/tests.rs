@@ -305,6 +305,7 @@ fn a_failed_poll_can_only_project_current_local_resources() {
         target: Some(&target),
         id: first.identity.clone(),
         operation_id: "a".repeat(32),
+        service: None,
     };
     let projected = session
         .local_status_for(Some("timeout"), Some(&first.generation))
@@ -345,6 +346,7 @@ async fn a_generated_id_cannot_join_or_replace_an_existing_session() {
         target: Some(&target),
         id: id.clone(),
         operation_id: "b".repeat(32),
+        service: None,
     };
     let collision = async || {
         let action = Action::Up {

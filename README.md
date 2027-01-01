@@ -6,9 +6,10 @@ a command from the host, open a shell, or connect to a container's SSH
 server with OpenSSH, SCP, SFTP or VS Code. An optional HTTP API supports
 automation and interactive terminals.
 
-For [self-hosted remote builds](docs/guides/peer-builds.md), the experimental
-`peer` build lets you upload a source tree, start work on another Gateway and
-collect results later. Its HTTP listener uses the new session API.
+For [remote builds](docs/guides/peer-builds.md), enable the experimental
+`peer` feature on both Gateways. Upload source, start a build on the server's
+Podman host or an explicitly selected [Modal sandbox](docs/guides/peer-builds.md#build-on-modal)
+and collect results later. The service holds the provider credentials.
 
 Use Podman or Docker on Linux, Colima or Apple Container on macOS, or
 the host CLI for [ephemeral builds on Modal](docs/guides/modal.md).

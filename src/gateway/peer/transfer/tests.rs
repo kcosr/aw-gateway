@@ -15,7 +15,7 @@ fn start(path: &str, basename: &str) -> Start {
     }
 }
 
-fn guest(argv: &[impl AsRef<std::ffi::OsStr>]) -> Client {
+fn guest(argv: &[impl AsRef<std::ffi::OsStr>]) -> Process {
     let child = tokio::process::Command::new(&argv[0])
         .args(&argv[1..])
         .stdin(Stdio::piped())
@@ -25,10 +25,10 @@ fn guest(argv: &[impl AsRef<std::ffi::OsStr>]) -> Client {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    Client(child)
+    Process::local(child).unwrap()
 }
 
-fn copier(start: &Start, root: &FilePath, upload: bool) -> Client {
+fn copier(start: &Start, root: &FilePath, upload: bool) -> Process {
     guest(&start.argv(root, ".aw-gateway", upload).unwrap())
 }
 
@@ -171,13 +171,17 @@ async fn a_lost_reader_stops_the_copier_without_losing_the_guest() {
 
 #[tokio::test]
 async fn cancellation_ends_every_process_that_holds_a_pipe() {
-    let mut client = guest(&["sh", "-c", "sleep 600 & echo ready; wait"]);
-    let mut stdout = client.0.stdout.take().unwrap();
+    let client = guest(&["sh", "-c", "sleep 600 & echo ready; wait"]);
+    let Process {
+        mut stdout,
+        mut exit,
+        ..
+    } = client;
     stdout.read_exact(&mut [0; 6]).await.unwrap();
     let cancel = CancellationToken::new();
     cancel.cancel();
     let work = async move {
-        client.0.wait().await?;
+        exit.wait().await?;
         Err::<Outcome, _>(anyhow::anyhow!("the guest must not finish"))
     };
     let result = guarded(&cancel, Duration::from_secs(60), work).await;

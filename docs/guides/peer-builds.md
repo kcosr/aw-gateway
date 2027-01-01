@@ -2,9 +2,11 @@
 
 **Experimental.** Build both binaries with `cargo build --locked --features peer --bin aw-gateway`. Keep a separate copy of the result before building Gateway again. The feature selects the new HTTP contract at compile time. The standard build still provides the [original HTTP API](../http-api.md). Each process serves one contract.
 
-Run one service on a Linux build machine with rootless Podman. Use the CLI from a machine with no container engine. Select a remote by its local target name. The service owns the guest, so closing the client leaves accepted work running. Each guest runs one command or transfer at a time.
+Run one service with rootless Podman, [Modal](#build-on-modal) or both. Use the CLI from a machine with no container engine. Select a remote by its local target name. The service owns the guest, so closing the client leaves accepted work running. Each guest runs one command or transfer at a time.
 
 ## Configure the build machine
+
+The example below uses rootless Podman on Linux.
 
 Use a dedicated, unprivileged account with a private state directory and exclusive control of its build targets. Arrange disk quotas, CPU, memory and task limits before sharing the machine. The service caps session counts, time and retained output. It cannot impose a host disk quota.
 
@@ -95,6 +97,63 @@ Use `custom` with an absolute `ca_file` for a private CA, or `system_plus_custom
 
 Add a separate target for each endpoint and profile pair. For example, `farm-large` could use another profile on the same server, and `lab` could select `checks` on another server. Use `targets --json` to see configured destinations. A peer must be selected explicitly. Gateway never forwards an SSH request to a peer or retries on another server. Keep the destination with your session and operation IDs.
 
+## Build on Modal
+
+**Uploading to a Modal profile sends your files to Modal and can incur charges.**
+Use a separate destination name so operators can see where their source goes.
+The Gateway server makes the outbound provider connection. Only that server
+needs the [Modal helper, profile and egress](modal.md). The client uses its
+ordinary Gateway key. Use an image with an existing writable `/work`, Python
+3.9 or later and the dependencies for an offline build.
+
+On the server, start with the [Modal sample](../../aw-gateway.modal.sample.toml)
+and its fixed target. Set the profile, controller paths and IDs as described
+in the [setup guide](modal.md). Add the `[http]`, TLS and caller sections
+from the Podman example. Grant the caller `profiles = ["hosted"]`. Add the
+following launch and profile.
+
+```toml
+[launches.check]
+target = "fixed"
+command = ["/usr/bin/make", "--no-print-directory", "{var.suite}"]
+cwd = "/work/src"
+vars.suite = { type = "enum", values = ["smoke", "full"], default = "smoke" }
+
+[http.profiles.hosted]
+backend = "modal"
+target = "fixed"
+launches = ["check"]
+capabilities = ["upload", "download"]
+```
+
+On the client, add this target and use `cloud` in place of `farm` in the
+[build commands](#run-and-collect).
+
+```toml
+[targets.cloud]
+kind = "peer"
+backend = "modal"
+endpoint = "https://build.example.test:9443"
+profile = "hosted"
+token_file = "/run/secrets/cloud"
+trust = "system"
+```
+
+Both sides must opt into `backend = "modal"`. Each defaults to `podman`.
+Gateway checks the selection at session creation and again before commands
+and transfers. The server chooses fixed resources or the target's defaults.
+The guest must have networking disabled. Keep copies and working directories
+inside the configured `modal.workdir`. Each provider target's sandbox quota
+applies across callers in addition to the peer limits.
+
+The shorter of the service and target timeouts governs each operation.
+[Modal reserves time for cleanup](modal.md) near the lifetime limit, so
+collect results early. Preserve the service account, absolute configuration
+path, state directory and Modal authority during recovery. An unreachable
+provider can continue billing. Keep the service running to retry cleanup.
+Check `cleanup_pending` before assuming termination. Never issue a replacement
+for an operation whose outcome is unknown.
+
 ## Run and collect
 
 Use a reviewed directory containing a Makefile with a `smoke` goal that produces `out/`. Choose fresh IDs. The following Linux example uses the peer build with the client configuration in its usual location.
@@ -122,13 +181,13 @@ aw-gateway stop farm --session-id "$sid"
 
 `status` reports deadlines in Unix seconds. Reading status and output never extends a deadline. Stop, expiry and service restart discard the guest, files and output. Restart marks uncollected artifacts as `discarded_by_restart`. A previously recorded exit remains available for 24 hours after closure. An interrupted operation has status `unknown` if its exit was never recorded. Gateway retains a spent ID after the receipt expires. This experimental journal accepts 100,000 distinct sessions over its lifetime. Use a new session for new work.
 
-Gateway reports `command_timeout` when a command or transfer exceeds its time limit and `output_limit` if a command emits more than 1 GiB across both streams. In either case it removes the guest and then records the operation as cancelled. Avoid exit code 125 in build scripts. Podman uses it for runtime errors. Gateway treats that code as an unknown outcome and discards the guest.
+Gateway reports `command_timeout` when a command or transfer exceeds its time limit and `output_limit` if a command emits more than 1 GiB across both streams. In either case it removes the guest and then records the operation as cancelled. When Modal confirms that a command never started, Gateway reports `not_started` and marks the operation cancelled after removal. An uncertain launch still has status `unknown`. Avoid exit code 125 on Podman, which reserves it for runtime errors. Gateway treats that code on Podman as an unknown outcome and discards the guest. Modal returns a confirmed 125 as an ordinary command exit.
 
-Only one service can hold the journal in the account's Gateway state directory. Preserve that directory across restarts. The server records the guest's creation label and full ID before starting it. It releases capacity after it verifies removal of the original guest and directory. Cleanup retries while `cleanup_pending` is true. Restore the recorded runtime, workspace location and target if these changed.
+Only one service can hold the journal in the account's Gateway state directory. Preserve that directory across restarts. For Podman, the server records the guest's creation label and full ID before starting it. It releases capacity after it verifies removal of the original guest and directory. Cleanup retries while `cleanup_pending` is true. Restore the recorded runtime, workspace location and target if these changed.
 
-If the service died during creation, even an empty lookup can predate a late Podman process. Keep the slot reserved. Check the service log and include `podman ps --external` when inspecting the dedicated store. Resolve any storage-only residue with the host operator. If no guest ever appears, a host reboot settles whether the create process can still run. Restart Gateway with its original state to finish recovery. Never delete the journal to free a slot.
+If the service died during Podman creation, even an empty lookup can predate a late Podman process. Keep the slot reserved. Check the service log and include `podman ps --external` when inspecting the dedicated store. Resolve any storage-only residue with the host operator. If no guest ever appears, a host reboot settles whether the create process can still run. Restart Gateway with its original state to finish recovery. Never delete the journal to free a slot.
 
-Use this build for isolated qualification. The remote backend currently accepts Linux Podman only. Existing local [Modal](modal.md), Docker, Colima and Apple Container commands keep their own lifecycles.
+Use this build for isolated qualification. Docker, Colima and Apple Container remain local targets.
 
 ## HTTP client reference
 
@@ -138,11 +197,15 @@ messages up to 64 KiB. Use identity HTTP content encoding for all bodies.
 Use 1–64 ASCII letters, digits, underscores or hyphens for each ID.
 
 1. `GET /profiles` lists the caller's profile names, exported launch variables,
-   grants and deadlines.
-2. `PUT /sessions/{sid}` with `{"profile":"checks"}` opens a session. A 202
+   grants, backend, guest networking and effective deadlines. A Modal
+   profile also reports its fixed resource selection.
+2. `PUT /sessions/{sid}` with `{"profile":"checks","backend":"podman"}`
+   opens a session. Use `"backend":"modal"` for hosted profiles.
+   An omitted backend requests Podman. A 202
    means startup is in progress. Repeat with the same caller, ID and profile
    to retrieve the existing session. An ended ID never creates a new guest.
 3. Read `GET /sessions/{sid}` and wait for `state` to be `ready`.
+   Verify `backend` and `profile` against your destination.
    Save its `instance` and `revision` with your new operation ID before
    submitting work. Each admitted command or transfer advances the revision.
 4. `POST /sessions/{sid}/commands` returns 202 once admitted. Provide either

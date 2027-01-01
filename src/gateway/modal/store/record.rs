@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-fn digest(domain: &[u8], parts: &[&[u8]]) -> String {
+pub(in crate::gateway::modal) fn digest(domain: &[u8], parts: &[&[u8]]) -> String {
     let mut hash = Sha256::new();
     hash.update(b"aw-gateway/modal/v1/");
     hash.update(domain);

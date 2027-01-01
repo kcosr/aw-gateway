@@ -7482,6 +7482,7 @@ trust = "system"
             PeerTarget {
                 endpoint: "https://build.example.test:9443".into(),
                 profile: "checks".into(),
+                backend: PeerBackend::Podman,
                 token_file: PathBuf::from("/run/secrets/farm"),
                 trust: TlsClientTrustMode::System,
                 ca_file: None,
@@ -7489,7 +7490,16 @@ trust = "system"
         );
         assert_eq!(cfg.default_target(), None);
         assert!(cfg.effective_targets().unwrap().is_empty());
+        // Podman unless the target says otherwise. Nothing else names a backend.
+        let hosted = load(&format!("{FARM}backend = \"modal\"\n")).unwrap();
+        assert_eq!(hosted.targets.peers["farm"].backend, PeerBackend::Modal);
+        assert!(
+            toml::to_string(&hosted)
+                .unwrap()
+                .contains("backend = \"modal\"")
+        );
         let written = toml::to_string(&cfg).unwrap();
+        assert!(written.contains("backend = \"podman\""), "{written}");
         assert!(
             written.contains("kind = \"peer\"") && written.contains("profile = \"checks\""),
             "{written}"
@@ -7635,6 +7645,8 @@ trust = "system"
             (format!("{FARM}use = [\"base\"]\n"), "targets.farm"),
             (format!("{FARM}image = \"ubuntu/dev\"\n"), "targets.farm"),
             (format!("{FARM}token = \"inline-key\"\n"), "targets.farm"),
+            (format!("{FARM}backend = \"Modal\"\n"), "targets.farm"),
+            (format!("{FARM}backend = \"docker\"\n"), "targets.farm"),
             (
                 FARM.replace("[targets.farm]", "[target_templates.farm]"),
                 "a peer is not a template",

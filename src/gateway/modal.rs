@@ -1,10 +1,13 @@
-//! CLI-only coordinator for foreground build sessions on Modal.
+//! Coordinator for build sessions on Modal. The CLI runs each operation in the
+//! foreground. The peer service reuses the same durable sessions through `peer`.
 //!
 //! Successful admission is separate from command delivery. The operation file
 //! lock spans provider calls, but the metadata lock never does. Stop bypasses
 //! the former and fences any late acknowledgements via the record revision.
 mod bridge;
 mod lifecycle;
+#[cfg(feature = "peer")]
+pub(super) mod peer;
 mod projection;
 mod recovery;
 pub(super) mod store;
@@ -21,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use store::{Delivery, Identity, Phase, Record, Stamp, Store};
+use tokio_util::sync::CancellationToken;
 
 /// Resolve the real executable once. An atomic upgrade can unlink it
 /// while a long-lived listener still needs to guard the original prefix.
@@ -68,6 +72,8 @@ struct Session<'a> {
     target: Option<&'a ModalTarget>,
     id: Identity,
     operation_id: String,
+    // Set only for the peer service. The CLI is interrupted by signals instead.
+    service: Option<CancellationToken>,
 }
 
 // Only explicitly categorized errors may enter status, state or diagnostics.
@@ -125,6 +131,7 @@ impl<'a> Session<'a> {
             store,
             id,
             operation_id: crate::random::random_hex(16)?,
+            service: None,
         })
     }
 
@@ -134,11 +141,18 @@ impl<'a> Session<'a> {
 
     fn client<'b>(&'b self, record: &'b Record) -> Result<Bridge<'b>> {
         self.check_authority(record)?;
-        Ok(Bridge::new(
-            self.controller,
-            &record.generation,
-            &self.operation_id,
-        ))
+        Ok(self.bridge(&record.generation))
+    }
+
+    fn bridge<'b>(&'b self, generation: &'b str) -> Bridge<'b> {
+        Bridge::new(self.controller, generation, &self.operation_id)
+            .for_service(self.service.as_ref())
+    }
+
+    fn cancelled(&self) -> bool {
+        self.service
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
     }
 
     fn check_authority(&self, record: &Record) -> Result<()> {

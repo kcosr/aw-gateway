@@ -1,6 +1,6 @@
 # aw-gateway Agent Instructions
 
-AW Gateway manages container workspaces and CLI-only Modal build sessions.
+AW Gateway manages container workspaces and Modal build sessions.
 Start with the [operator README](README.md), [documentation index](docs/README.md)
 and [contributor guide](docs/development.md).
 

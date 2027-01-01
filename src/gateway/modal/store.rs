@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 pub(super) use clock::Stamp;
 pub(in crate::gateway) use mounts::check_mount;
+#[cfg(feature = "peer")]
+pub(super) use record::digest;
 pub(super) use record::{Command, Delivery, Identity, Phase, Receipt, Record};
 
 #[derive(Debug)]
@@ -75,12 +77,18 @@ impl Store {
         files::exists(&self.dir)
     }
 
-    fn at(uid: u32, root: &Path, state: &Path) -> Result<Self> {
+    pub(super) fn at(uid: u32, root: &Path, state: &Path) -> Result<Self> {
         let scope = Scope::new(uid, root)?;
         let dir = std::path::absolute(state)?
             .join("modal/v1")
             .join(scope.key());
         Ok(Self { scope, dir })
+    }
+
+    /// Names this controller's state by its user and root config path.
+    #[cfg(feature = "peer")]
+    pub fn key(&self) -> String {
+        self.scope.key()
     }
 
     pub fn identity(

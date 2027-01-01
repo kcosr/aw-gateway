@@ -1295,6 +1295,7 @@ fn target_entries(
                 image: "-".into(),
                 backend: model::TargetBackend::Peer {
                     kind: "peer",
+                    backend: peer.backend,
                     profile: peer.profile.clone(),
                     endpoint: peer.endpoint.clone(),
                 },

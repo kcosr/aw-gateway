@@ -9,7 +9,7 @@ fn sample(id: &str) -> Record {
         profile: "build".into(),
         target: "builder".into(),
         instance: "ab".repeat(16),
-        pin: Default::default(),
+        pin: Pin::Podman(Box::default()),
         state: Phase::Starting,
         operations: Vec::new(),
         expires_at: now() + 60,

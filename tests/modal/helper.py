@@ -2,9 +2,12 @@
 """Offline model of the Modal helper. Each invocation handles one real gateway request.
 
 The fake records synthetic requests outside the gateway state tree. It never
-imports a provider SDK, opens a network connection or executes a guest command.
+imports a provider SDK or opens a network connection. The only guest program it
+runs is the gateway's own copier, kept below a directory for that sandbox.
 """
 
+from contextlib import suppress
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -13,7 +16,9 @@ import select
 import signal
 import socket
 import struct
+import subprocess
 import sys
+import threading
 import traceback
 
 
@@ -64,7 +69,59 @@ def pause(point):
             sys.exit(0)
 
 
+def copier(argv, root):
+    """Stream through the real guest copier, which may stop before its input ends."""
+    # Move the workspace path below this sandbox. Everything else is unchanged.
+    argv[7] = str(root) + argv[7]
+    child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, bufsize=0)
+    received, drained, sent = 0, False, 0
+
+    def forward():
+        nonlocal received, drained
+        with child.stdin, suppress(BrokenPipeError):
+            while child.poll() is None and not drained:
+                if select.select([source], [], [], 0.01)[0]:
+                    data = os.read(source.fileno(), 65536)
+                    received += len(data)
+                    drained = not data
+                    child.stdin.write(data)
+
+    feeder = threading.Thread(target=forward, daemon=True)
+    feeder.start()
+    while data := child.stdout.read(65536):
+        output.write(data)
+        output.flush()
+        sent += len(data)
+    diagnostic = child.stderr.read()
+    code = child.wait()
+    feeder.join()
+    log("copied", received=received, drained=drained, sent=sent)
+    return code, received, drained, sent, diagnostic
+
+
+def check(suite, work):
+    """A build: read the uploaded input, leave a report and print to both streams."""
+    assert source.read() == b""
+    (work / "out").mkdir(exist_ok=True)
+    data = (work / "inputs/source").read_bytes()
+    (work / "out/report").write_bytes(suite.encode() + b":" + data)
+    return 3 if suite == "fail" else 0, f"checking {suite}\n".encode(), b"1 warning\n"
+
+
+def in_use(instance):
+    """Whether an earlier helper still serves a command in this sandbox."""
+    with (instance / "lease").open("a") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
 def execute(request, instance):
+    lease = (instance / "lease").open("a")
+    fcntl.flock(lease, fcntl.LOCK_EX)  # Held until this helper is done.
     process = "ex-" + envelope["operation_id"]
     (instance / "process").write_text(process)
     pause("before-exec-id")
@@ -75,21 +132,31 @@ def execute(request, instance):
         send("failure", category="input_incomplete", stage="stream")
         return
     argv = request["argv"]
-    code = int(argv[1]) if argv[0] == "exit" else 0
-    # Send more than a pipe buffer before consuming input to require independent pumps.
-    diagnostic = b"\xff\x00\x80" * 100000 if argv[0] == "duplex" else b""
+    root = instance.resolve() / "root"
+    code = received = sent = 0
+    payload = diagnostic = b""
+    drained = argv[0] != "early-exit"
+    if argv[0] == "python3":
+        code, received, drained, sent, diagnostic = copier(argv, root)
+    elif argv[0] == "/opt/check":
+        code, payload, diagnostic = check(argv[1], root / request["cwd"].lstrip("/"))
+    elif argv[0] == "exit":
+        code = int(argv[1])
+    elif argv[0] == "duplex":
+        # Send more than a pipe buffer before consuming input to require independent pumps.
+        diagnostic = b"\xff\x00\x80" * 100000
     error.write(diagnostic)
     error.close()
-    early = argv[0] == "early-exit"
-    payload = b"" if early else source.read()
+    if argv[0] not in ("python3", "/opt/check", "early-exit"):
+        payload = source.read()
+        received = len(payload)
     source.close()
-    received = len(payload)
     if fault == "break-output":
         payload = b"x" * (256 * 1024)
     output.write(payload)
     output.close()
-    reply = dict(exit_code=code, stdin_bytes=received, stdout_bytes=len(payload),
-                 stderr_bytes=len(diagnostic), stdin_eof=not early, stdout_eof=True, stderr_eof=True)
+    reply = dict(exit_code=code, stdin_bytes=received, stdout_bytes=sent + len(payload),
+                 stderr_bytes=len(diagnostic), stdin_eof=drained, stdout_eof=True, stderr_eof=True)
     if fault == "wrong-count":
         reply["stdout_bytes"] += 1
     if fault == "missing-eof":
@@ -126,6 +193,8 @@ def serve():
     generation = envelope["generation"]
     sandbox = "sb-" + generation
     instance = Path(sandbox)
+    if Path("unavailable").exists() and op not in ("create", "exec"):
+        return send("failure", category="unavailable", stage=op)
     log(op, generation=generation, body=body)
     if op in ("create", "recover"):
         assert body["app"] == "builds" and body["app_id"] == "ap-Example"
@@ -159,6 +228,7 @@ def serve():
             return execute(body, instance)
         assert timeout == body["timeout"]
         instance.mkdir()  # Duplicate provisioning of one generation fails the test.
+        (instance / "root" / body["workdir"].lstrip("/")).mkdir(parents=True)
         pause("before-create-id")
         send("created", sandbox_id=sandbox)
         assert expect("recorded") == {}
@@ -169,6 +239,8 @@ def serve():
         if fault == "stop-error":
             return send("failure", category="unavailable", stage="terminate")
         assert instance.is_dir()
+        if in_use(instance):
+            log("terminate-in-use")
         if fault != "still-stopping":
             (instance / "terminal").write_text("user_terminated")
     else:

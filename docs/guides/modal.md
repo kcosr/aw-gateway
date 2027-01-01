@@ -51,9 +51,11 @@ container. Status and teardown stay available to resolve conflicts.
 
 The host CLI has the authority to spend money, run arbitrary commands
 and discard the disk. Only trusted operators and agents should have access.
-HTTP and SSH clients cannot discover or use Modal targets. There is no
-guest Gateway agent, OIDC identity injection, SSH attach, interactive
-shell, PTY, detached execution, volume or snapshot.
+SSH and the standard HTTP API cannot use Modal. The experimental
+[peer build](peer-builds.md#build-on-modal) can export named profiles.
+A peer client can detach while the service continues to run the foreground
+command. The guest has no Gateway agent, OIDC identity injection, SSH,
+interactive shell, PTY, persistent volume or snapshot.
 
 Gateway blocks guest networking by default. To allow normal VM networking,
 set `network_enabled = true` directly under `[targets.builder]` or on a
