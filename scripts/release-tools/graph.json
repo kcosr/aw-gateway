@@ -50,6 +50,11 @@
         "conformance-fixtures"
       ]
     },
+    "all_features": {
+      "aw-gateway": [
+        "peer"
+      ]
+    },
     "workspace": false,
     "related_repositories": [],
     "cargo_config": null,

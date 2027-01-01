@@ -27,6 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 mod inspect_tests;
+#[cfg(feature = "peer")]
+mod instance;
 mod network;
 mod parse;
 mod recovery;

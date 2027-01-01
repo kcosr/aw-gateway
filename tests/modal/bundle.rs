@@ -70,7 +70,7 @@ container_mounts = [{{ source = {prefix:?}, target = "/input", mode = "ro" }}]
 
 // On Linux, current_exe() returns a path ending in " (deleted)" after an
 // atomic replacement. The first request can arrive after the upgrade.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "peer")))]
 #[tokio::test]
 async fn replacing_gateway_before_first_http_up_keeps_mixed_config_usable() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

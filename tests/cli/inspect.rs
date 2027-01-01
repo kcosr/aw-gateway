@@ -183,3 +183,47 @@ fn stopped_container_is_still_present_until_removed() {
         .stdout("removed worker-abc123\n");
     assert!(!dir.path().join("container").exists());
 }
+
+#[cfg(feature = "peer")]
+#[test]
+fn listener_configuration_cannot_disable_local_operations() {
+    for invalid in [
+        "[http]\nenabled = true\nenabled_actions = ['up']",
+        "[http]\nlisten = 'not an address'",
+    ] {
+        let dir = running_container();
+        let path = dir.path().join("gateway.toml");
+        let gateway = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            format!("{gateway}\n[ssh_dispatch]\nenabled_actions = ['help', 'status']\n{invalid}\n"),
+        )
+        .unwrap();
+        let run = || {
+            let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("aw-gateway"));
+            cmd.arg("--config")
+                .arg(&path)
+                .env_remove("SSH_ORIGINAL_COMMAND")
+                .env("AW_GATEWAY_STATE_HOME", dir.path().join("state"))
+                .env("AW_GATEWAY_CONFIG_HOME", dir.path().join("config"));
+            cmd
+        };
+        run()
+            .args(["config", "validate"])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("invalid HTTP settings"));
+        run()
+            .arg("http")
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("invalid HTTP settings"));
+        run()
+            .env("SSH_ORIGINAL_COMMAND", "help")
+            .assert()
+            .success()
+            .stdout(predicates::str::contains("AW Gateway commands"));
+        command(&dir, "stop").assert().success();
+        run().args(["reconcile", "worker"]).assert().success();
+    }
+}

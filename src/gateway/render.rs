@@ -213,6 +213,8 @@ pub(super) fn render_targets(entries: Vec<TargetEntry>, json: bool) -> anyhow::R
                 TargetBackend::Container {
                     access, container, ..
                 } => (access.as_str(), container.as_str()),
+                #[cfg(feature = "peer")]
+                TargetBackend::Peer { kind, profile, .. } => (*kind, profile.as_str()),
                 TargetBackend::Modal { kind, .. } => (*kind, "-"),
             };
             println!(
@@ -229,6 +231,11 @@ pub(super) fn render_targets(entries: Vec<TargetEntry>, json: bool) -> anyhow::R
                     choices: Some(options),
                     ..
                 } => (&options.resources, &options.resource_vars),
+                #[cfg(feature = "peer")]
+                TargetBackend::Peer { endpoint, .. } => {
+                    println!("  {endpoint}");
+                    continue;
+                }
                 TargetBackend::Container { choices: None, .. } => continue,
             };
             println!("  {}", resource_text(resources, Some(bindings)));

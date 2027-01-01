@@ -118,6 +118,7 @@ pub(super) enum GatewayOperationResult {
 pub(super) enum Origin {
     LocalCli,
     Ssh,
+    #[cfg(any(not(feature = "peer"), test))]
     Http,
 }
 
@@ -127,6 +128,12 @@ impl Origin {
         cfg: &GatewayConfig,
         target: Option<&str>,
     ) -> OperationResult<()> {
+        // The peer client is an explicit CLI path, never a local runtime
+        // target or a way to forward an incoming SSH request.
+        #[cfg(feature = "peer")]
+        if target.is_some_and(|name| cfg.targets.peers.contains_key(name)) {
+            return Err(OperationError::disabled_action("expected a local target"));
+        }
         if self != Self::LocalCli
             && target.is_some_and(|name| cfg.modal_targets().contains_key(name))
         {
@@ -274,6 +281,7 @@ pub(super) async fn execute_operation(
         | Op::Remove { target, .. } => target.as_deref(),
         _ => None,
     };
+    origin.check_target(&cfg, selected)?;
     let builder = selected.and_then(|name| cfg.modal_targets().get(name));
     // Never send creation input through container defaults or image aliases.
     // Reject it even if a nonlocal caller bypassed its strict request parser.
@@ -307,7 +315,6 @@ pub(super) async fn execute_operation(
         }
     }
     if let Some(builder) = builder {
-        origin.check_target(&cfg, selected)?;
         return builder::target(&cfg, &context, &builder.workdir, operation).await;
     }
     match operation {

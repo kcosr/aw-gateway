@@ -53,6 +53,21 @@ pub enum GatewayCommand {
     /// List configured targets, resource choices and defaults.
     Targets(TargetsArgs),
     Http,
+    #[cfg(feature = "peer")]
+    /// Read the retained output of a peer command.
+    Logs {
+        #[command(flatten)]
+        operation: PeerOperation,
+        /// Resume at a byte offset shown by a previous reader.
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        /// Follow until the command exits.
+        #[arg(long)]
+        follow: bool,
+    },
+    #[cfg(feature = "peer")]
+    /// Cancel an active peer operation and discard its entire guest and files.
+    Cancel(PeerOperation),
     SetDefault(SetDefaultArgs),
     ShowDefault,
     ResetDefault,
@@ -152,6 +167,11 @@ pub struct ReconcileArgs {
 
 #[derive(Debug, Args, Clone)]
 pub struct StatusArg {
+    #[cfg(feature = "peer")]
+    /// Read the saved result of one peer operation.
+    #[arg(long)]
+    pub operation_id: Option<String>,
+
     pub target: Option<String>,
 
     #[arg(long)]
@@ -239,6 +259,20 @@ pub struct AddContainerKeyArgs {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
+    #[cfg(feature = "peer")]
+    /// Submit work under this unique peer operation ID.
+    #[arg(long)]
+    pub operation_id: Option<String>,
+
+    #[cfg(feature = "peer")]
+    /// Return after the peer accepts the operation.
+    #[arg(long)]
+    pub detach: bool,
+
+    #[cfg(feature = "peer")]
+    #[arg(long, requires = "detach")]
+    pub json: bool,
+
     pub target: Option<String>,
 
     #[arg(long)]
@@ -376,4 +410,14 @@ pub enum ServiceCommand {
     Enable { name: String },
     /// Save a disabled preference; the agent stops the service on its next poll.
     Disable { name: String },
+}
+
+#[cfg(feature = "peer")]
+#[derive(Debug, Args)]
+pub struct PeerOperation {
+    pub target: String,
+    #[arg(long)]
+    pub session_id: String,
+    #[arg(long)]
+    pub operation_id: String,
 }

@@ -62,6 +62,7 @@ mod execution;
 mod failures;
 mod health;
 mod host_socket_exposures;
+#[cfg(not(feature = "peer"))]
 mod http;
 mod identity;
 mod identity_token;
@@ -71,6 +72,8 @@ mod listener;
 mod modal;
 mod model;
 mod ops;
+#[cfg(feature = "peer")]
+mod peer;
 mod published_port;
 mod reconcile;
 mod render;
@@ -85,7 +88,9 @@ use client::{read_default_selection, resolve_target_selection};
 #[cfg(test)]
 use container_spec::DEFAULT_SESSION_SHELL_ENV;
 use control_sockets::render_control_socket_paths;
-use execution::{OperationRunner, PreparedExecution, run_container_command_with_runtime};
+#[cfg(not(feature = "peer"))]
+use execution::PreparedExecution;
+use execution::{OperationRunner, run_container_command_with_runtime};
 use health::run_argv_with_options;
 #[cfg(test)]
 use health::run_health_check;
@@ -99,7 +104,6 @@ use ops::{
     CapturedStream, ExecutionOutcome, GatewayOperation, GatewayOperationResult,
     LaunchPassthroughArgs, OperationError, OperationExecutionOptions, OperationMode,
     OperationResult, Origin, SshGatewayOperation, SuppliedLaunchVars, execute_operation,
-    lookup_launch,
 };
 use render::{
     render_default_selection, render_launch_detail, render_launches, render_remove_result,
@@ -178,9 +182,20 @@ pub async fn run_with_context(args: GatewayArgs, context: RuntimeContext) -> any
     let (log_config, console) =
         gateway_logging(cfg.as_ref().ok(), args.command.as_ref(), &context)?;
     let _logging = logging::init_gateway(log_config, args.log_level.as_deref(), console, &context)?;
+    #[cfg(feature = "peer")]
+    if let Ok(cfg) = &cfg
+        && let Some(exit) = peer::dispatch(cfg, args.command.as_ref(), &context).await?
+    {
+        if exit != 0 {
+            std::process::exit(exit);
+        }
+        return Ok(());
+    }
     let (operation, json) = match args.command {
         Some(GatewayCommand::Config(_)) => {
             let cfg = cfg?;
+            #[cfg(feature = "peer")]
+            peer::validate(&cfg)?;
             if cfg.modal.is_some() {
                 modal::store::check_config(&cfg)?;
             }
@@ -245,7 +260,18 @@ pub async fn run_with_context(args: GatewayArgs, context: RuntimeContext) -> any
             let json = targets.json;
             (GatewayOperation::from_targets_args(targets), json)
         }
+        #[cfg(not(feature = "peer"))]
         Some(GatewayCommand::Http) => return http::serve(cfg?).await,
+        #[cfg(feature = "peer")]
+        Some(GatewayCommand::Http) => {
+            anyhow::ensure!(context.is_empty(), "the peer listener accepts no context");
+            return peer::serve(cfg?).await;
+        }
+        #[cfg(feature = "peer")]
+        Some(GatewayCommand::Logs { .. } | GatewayCommand::Cancel(_)) => {
+            let _ = cfg?;
+            anyhow::bail!("expected a configured peer target")
+        }
         Some(GatewayCommand::SetDefault(selection)) => {
             (GatewayOperation::from_set_default_args(selection)?, false)
         }
@@ -301,6 +327,10 @@ fn gateway_console(cfg: Option<&GatewayConfig>, command: Option<&GatewayCommand>
     let Some(cfg) = cfg else {
         return Console::Configured;
     };
+    #[cfg(feature = "peer")]
+    if peer::is_remote(cfg, command) {
+        return Console::Disabled;
+    }
     let stream = match command {
         Some(GatewayCommand::Connect(_)) => return Console::Stderr,
         Some(GatewayCommand::Cp(_)) => return Console::Disabled,
@@ -867,6 +897,7 @@ fn launch_arg_utf8_error(role: LaunchRunArgRole) -> &'static str {
     }
 }
 
+#[cfg(not(feature = "peer"))]
 async fn prepare_run_execution_with_config(
     cfg: GatewayConfig,
     target: Option<String>,
@@ -884,6 +915,7 @@ async fn prepare_run_execution_with_config(
         .map_err(OperationError::operation_failed)
 }
 
+#[cfg(not(feature = "peer"))]
 async fn prepare_launch_execution_with_config(
     cfg: GatewayConfig,
     name: &str,
@@ -892,7 +924,7 @@ async fn prepare_launch_execution_with_config(
     args: LaunchPassthroughArgs,
     context: RuntimeContext,
 ) -> OperationResult<PreparedExecution> {
-    let launch = lookup_launch(&cfg, name, Origin::Http)?;
+    let launch = ops::lookup_launch(&cfg, name, Origin::Http)?;
     let resolved_vars = resolve_launch_vars(name, &launch, &supplied)?;
     validate_launch_passthrough_args(name, &launch, &args)?;
     let target = launch.target.clone();
@@ -1251,6 +1283,20 @@ fn target_entries(
                     vars: variable_metadata(&target.vars),
                     resource_vars: target.public_bindings(),
                     resources: target.public_resources(),
+                },
+                mode: "ephemeral".into(),
+                default: false,
+            });
+        }
+        #[cfg(feature = "peer")]
+        for (name, peer) in &cfg.targets.peers {
+            entries.push(TargetEntry {
+                target: name.clone(),
+                image: "-".into(),
+                backend: model::TargetBackend::Peer {
+                    kind: "peer",
+                    profile: peer.profile.clone(),
+                    endpoint: peer.endpoint.clone(),
                 },
                 mode: "ephemeral".into(),
                 default: false,

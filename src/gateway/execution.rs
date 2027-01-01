@@ -12,10 +12,9 @@ use crate::gateway::ops::{
     OutputSelection,
 };
 use crate::paths;
-use crate::runtime::{
-    ContainerExecFiles, ContainerExecSpec, ContainerExecStatusResult, ContainerPtySession,
-    ContainerPtySize,
-};
+use crate::runtime::{ContainerExecFiles, ContainerExecSpec, ContainerExecStatusResult};
+#[cfg(not(feature = "peer"))]
+use crate::runtime::{ContainerPtySession, ContainerPtySize};
 use crate::template;
 use anyhow::Context;
 use std::collections::BTreeMap;
@@ -137,6 +136,7 @@ impl OperationRunner {
             .await
     }
 
+    #[cfg(not(feature = "peer"))]
     pub(super) async fn prepare(self) -> anyhow::Result<PreparedExecution> {
         let Self {
             runtime,
@@ -638,7 +638,11 @@ impl OperationBody {
                     .map(|cwd| paths::expand_home(&runtime.identity.container_home, cwd));
                 let exec_spec =
                     final_container_exec_spec(runtime, command, cwd, runtime.session_env()?, mode);
-                Ok(PreparedCommand { ready, exec_spec })
+                Ok(PreparedCommand {
+                    #[cfg(not(feature = "peer"))]
+                    ready,
+                    exec_spec,
+                })
             }
             Self::Launch {
                 launch,
@@ -658,7 +662,11 @@ impl OperationBody {
                 )?;
                 let command = render_launch_command(&launch.command, &vars, &args)?;
                 let exec_spec = final_container_exec_spec(runtime, command, cwd, env, mode);
-                Ok(PreparedCommand { ready, exec_spec })
+                Ok(PreparedCommand {
+                    #[cfg(not(feature = "peer"))]
+                    ready,
+                    exec_spec,
+                })
             }
         }
     }
@@ -680,12 +688,14 @@ pub(super) fn render_launch_command(
     Ok(rendered)
 }
 
+#[cfg(not(feature = "peer"))]
 pub(super) struct PreparedExecution {
     runtime: Runtime,
     session: OperationSessionGuard,
     prepared: PreparedCommand,
 }
 
+#[cfg(not(feature = "peer"))]
 impl PreparedExecution {
     pub(super) fn ready(&self) -> &ReadyStatus {
         &self.prepared.ready
@@ -722,6 +732,7 @@ impl PreparedExecution {
 }
 
 struct PreparedCommand {
+    #[cfg(not(feature = "peer"))]
     ready: ReadyStatus,
     exec_spec: ContainerExecSpec,
 }

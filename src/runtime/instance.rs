@@ -1,0 +1,67 @@
+//! Separate create and attach steps for a guest with one durable owner.
+use super::{
+    ContainerExecSpec, ContainerRunSpec, ContainerRuntime, RunRejected, apply_command_env,
+};
+use anyhow::{Context, ensure};
+use std::process::Stdio;
+use tokio::process::Child;
+
+impl ContainerRuntime {
+    /// Create a stopped guest and return its full ID. `RunRejected` means that
+    /// Podman finished and refused. Any other error leaves the outcome unknown.
+    pub(crate) async fn create_instance(&self, spec: &ContainerRunSpec) -> anyhow::Result<String> {
+        ensure!(self.is_podman(), "separate creation requires Podman");
+        let args = self.run_args(spec);
+        ensure!(
+            args.first().is_some_and(|arg| arg == "-d"),
+            "unexpected Podman run arguments"
+        );
+        let mut command = self.async_command().await?;
+        apply_command_env(&mut command, self.run_env(spec));
+        let output = command
+            .arg("create")
+            .args(&args[1..])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .context("run podman create")?;
+        if !output.status.success() {
+            let message = format!(
+                "podman create failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            // A wrapper can report a signal as 128 plus its number.
+            if matches!(output.status.code(), Some(1..=127)) {
+                return Err(RunRejected(message).into());
+            }
+            anyhow::bail!(message);
+        }
+        let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        ensure!(
+            id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "podman create did not return a full container ID"
+        );
+        Ok(id)
+    }
+
+    /// Attach plain pipes. The child leads its own process group because
+    /// rootless Podman can leave a helper holding these pipes after a kill.
+    pub(crate) async fn spawn_exec(&self, spec: &ContainerExecSpec) -> anyhow::Result<Child> {
+        let mut command = self.async_command().await?;
+        apply_command_env(&mut command, self.exec_env(spec));
+        command
+            .arg("exec")
+            .args(self.exec_args(spec))
+            .stdin(if spec.stdin_tty {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        command.spawn().context("start podman exec")
+    }
+}

@@ -2,6 +2,8 @@
 //! stream selects the root destination or becomes a command on the host.
 mod filters;
 mod paths;
+#[cfg(feature = "peer")]
+mod peer;
 mod receive;
 mod send;
 mod transport;
@@ -20,10 +22,10 @@ const MAGIC: &[u8; 5] = b"AWCP1";
 const MAX_PATH: usize = 4096;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-const GUEST: &str = include_str!("copy/guest.py");
+pub(super) const GUEST: &str = include_str!("copy/guest.py");
 const _: () = assert!(GUEST.len() + MAX_PATH + 512 < 64 * 1024);
 
-fn validate_relative(path: &str) -> Result<()> {
+pub(super) fn validate_relative(path: &str) -> Result<()> {
     ensure!(
         path.len() <= MAX_PATH && !path.contains('\\') && !path.chars().any(char::is_control),
         "invalid copy path"
@@ -78,21 +80,63 @@ pub(super) async fn check_retention(
     Ok(())
 }
 
+// The same source scan, receiver staging and filters apply to all transports.
+// A download on a peer needs its own copy of the bounded filter packet
+// because HTTP request EOF and guest stdin EOF have different meanings.
+async fn prepare(plan: &paths::Plan, args: &CopyArgs) -> Result<(Transfer, Option<Vec<u8>>)> {
+    let upload = plan.upload_destination();
+    let host = plan.host.clone();
+    let rules = plan
+        .filtered
+        .then(|| filters::Rules::load(plan, &args.exclude, args.gitignore))
+        .transpose()?;
+    if upload.is_some() {
+        let source = tokio::task::spawn_blocking(move || send::scan_filtered(&host, rules))
+            .await
+            .context("scan upload")??;
+        Ok((
+            Transfer::new(Some(source), None, upload, args.compress)?,
+            None,
+        ))
+    } else {
+        let packet = rules.as_ref().map(|rules| rules.packet.clone());
+        Ok((
+            Transfer::new(None, Some((host, rules)), None, args.compress)?,
+            packet,
+        ))
+    }
+}
+
 pub(super) async fn run(
     cfg: GatewayConfig,
     context: RuntimeContext,
     args: CopyArgs,
 ) -> Result<i32> {
-    validate_runtime_context(&cfg.context_vars, &context)?;
     let plan = paths::Plan::parse(&args)?;
     let target = &plan.target;
+    #[cfg(feature = "peer")]
+    if cfg.targets.peers.contains_key(target) {
+        ensure!(
+            context.is_empty(),
+            "peer targets do not accept runtime context"
+        );
+        let id = args
+            .session_id
+            .as_deref()
+            .context("cp requires --session-id for a peer target")?;
+        validate_session_id(id)?;
+        plan.protect(&cfg, &context, Some(id))?;
+        let (transfer, filter_packet) = prepare(&plan, &args).await?;
+        return peer::copy(&cfg, &plan, id, args.compress, filter_packet, transfer).await;
+    }
+    validate_runtime_context(&cfg.context_vars, &context)?;
     let is_modal = cfg.modal_targets().contains_key(target);
     ensure!(
         is_modal || cfg.targets.containers.contains_key(target),
         "cp requires an exact configured target name"
     );
     let ephemeral = is_modal || cfg.effective_target(target)?.mode == TargetMode::Ephemeral;
-    let id = args.session_id;
+    let id = args.session_id.clone();
     match (ephemeral, id.as_deref()) {
         (true, Some(id)) => validate_session_id(id)?,
         (true, None) => anyhow::bail!("cp requires --session-id for an ephemeral target"),
@@ -101,27 +145,6 @@ pub(super) async fn run(
     }
     plan.protect(&cfg, &context, id.as_deref())?;
     let command = plan.command(args.compress);
-    let transfer = || async {
-        let upload = plan.upload_destination();
-        let host = plan.host.clone();
-        let rules = plan
-            .filtered
-            .then(|| filters::Rules::load(&plan, &args.exclude, args.gitignore))
-            .transpose()?;
-        let (source, download) = if upload.is_some() {
-            (
-                Some(
-                    tokio::task::spawn_blocking(move || send::scan_filtered(&host, rules))
-                        .await
-                        .context("scan upload")??,
-                ),
-                None,
-            )
-        } else {
-            (None, Some((host, rules)))
-        };
-        Transfer::new(source, download, upload, args.compress)
-    };
     if is_modal {
         return modal::copy(
             &cfg,
@@ -129,13 +152,13 @@ pub(super) async fn run(
             target,
             id.as_deref().context("missing session ID")?,
             command,
-            transfer().await?,
+            prepare(&plan, &args).await?.0,
         )
         .await;
     }
     let runtime = Runtime::from_config(cfg, Some(target), id, false, None, context).await?;
     plan.check_container(&runtime)?;
-    execution::copy(runtime, command, transfer().await?).await
+    execution::copy(runtime, command, prepare(&plan, &args).await?.0).await
 }
 
 #[cfg(test)]

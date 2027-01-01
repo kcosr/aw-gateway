@@ -2,6 +2,8 @@
 
 [AW Gateway](../README.md) · [Documentation](README.md)
 
+For the experimental peer build, see [remote build commands](guides/peer-builds.md#run-and-collect).
+
 Use `aw-gateway --help` for the host CLI or `aw-gateway COMMAND --help` for
 a command's options. `aw-gateway help` prints the [SSH dispatch](ssh.md)
 summary. With no command, Gateway enters SSH dispatch.
