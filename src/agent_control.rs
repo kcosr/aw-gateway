@@ -245,10 +245,15 @@ impl StreamProfile {
     }
 }
 
+// Leave room for the owner, worker and draining streams in the agent's
+// control connection budget. Each PTY can queue up to 1 MiB of input.
+pub(crate) const MAX_OWNER_PTY_SLOTS: u16 = 64;
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnerParams {
     pub(crate) token: String,
+    pub(crate) pty_slots: u16,
     pub(crate) profiles: BTreeMap<String, StreamProfile>,
 }
 
@@ -530,6 +535,7 @@ mod tests {
         let mut stream = open();
         stream.env.insert("LANG".into(), "synthetic-secret".into());
         let owner = OwnerParams {
+            pty_slots: 2,
             token: stream.token.clone(),
             profiles: [("shell".into(), shell())].into(),
         };

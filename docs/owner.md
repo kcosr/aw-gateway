@@ -26,6 +26,13 @@ services. The built-in [Access Flow relay](access-flow.md) can use
 `access_flow_execution_context` and a deployment identity token. Configure
 any site network or firewall policy before allowing the controller to run.
 
+Set `owner_pty_slots` under `[targets.NAME]` to limit simultaneous terminals
+in each guest. All PTY profiles share that limit. The default is 4 and
+the range is 0 through 64. Set 0 to disable terminals. A target without
+a PTY profile always reports 0. The worker has its own slot. When all
+terminal slots are full, another terminal open returns `refused` and the
+existing streams continue. Size the limit for the guest's resources.
+
 Define one or more `[targets.NAME.owner_profiles.PROFILE]` tables. Each
 table selects an executable and the data its caller may provide.
 
@@ -65,13 +72,15 @@ local CLI prints one JSON line when the agent is ready, then holds the
 session until shutdown. A typical reply has these fields.
 
 ```json
-{"version":1,"endpoint":"/run/user/1000/aw-owner/sandbox-abc123/owner.sock","instance":"0123456789abcdef0123456789abcdef","profiles":{"echo":"4c03d22eb600fae76db5d38401ee55b16ba33e2d286d332cda8a38cc0b963375","shell":"cfd043d04c1ccb21c8b96dd07f0f27e2801b8eb043ca00686a00ba0be22bf6b3"}}
+{"version":1,"endpoint":"/run/user/1000/aw-owner/sandbox-abc123/owner.sock","instance":"0123456789abcdef0123456789abcdef","pty_slots":4,"profiles":{"echo":"4c03d22eb600fae76db5d38401ee55b16ba33e2d286d332cda8a38cc0b963375","shell":"cfd043d04c1ccb21c8b96dd07f0f27e2801b8eb043ca00686a00ba0be22bf6b3"}}
 ```
 
 Verify version 1, the private endpoint, the 32-character lowercase hex
 instance ID and the expected profile digest before sending any credentials.
-`targets --json` lists `owner_profiles_sha256` locally. Pin each name and
-digest you use from a reviewed configuration. Adding an optional shell
+The announcement reports the effective limit in `pty_slots`. Local
+`targets --json` reports it in `owner_pty_slots` alongside
+`owner_profiles_sha256`. Changing the limit preserves each profile digest.
+Pin each name and digest you use from a reviewed configuration. Adding an optional shell
 leaves the worker digest unchanged. Verify the image, mounts and remaining
 configuration separately.
 
@@ -130,9 +139,8 @@ foreground program while retaining its shell.
 
 ## End and recover
 
-The agent reserves one pipe and four PTY slots independently. A required
-worker must consume an explicit EOF and exit successfully. Failure,
-cancellation or disconnection of that worker ends the guest. Closing a
+A required worker must consume an explicit EOF and exit successfully.
+Failure, cancellation or disconnection of that worker ends the guest. Closing a
 terminal ends that terminal session. Programs that create a separate
 session can survive until container removal.
 
@@ -159,5 +167,10 @@ loss ends the guest. If the host process dies before enrollment, an
 unclaimed agent times out after 120 seconds. After any interruption,
 verify container absence and zero sessions with `status --json`. Use the
 same configuration and context with [reconcile](lifecycle.md#recovering-interrupted-cleanup)
-or explicit `remove` to finish cleanup. Drain existing owners before changing
+or explicit `remove` to finish cleanup. If you remove the guest while
+the owner is still live, Gateway can refuse to delete its files. Wait for
+the owner to exit and check the workspace. Retry removal with the original
+context if needed. Gateway keeps files when it cannot verify that context.
+
+Drain existing owners before changing
 their profiles, target settings or installed binaries.

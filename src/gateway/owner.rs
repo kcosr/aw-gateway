@@ -106,11 +106,16 @@ impl Runtime {
             .as_ref()
             .context("missing owner state")?
             .join("owner.sock");
+        let pty_slots = self
+            .target
+            .owner_pty_limit()
+            .context("missing owner profiles")?;
         let token = self.control_token()?;
         let request = ControlEnvelope {
             id: json!("owner"),
             request: ControlRequest::Own(OwnerParams {
                 token: token.clone(),
+                pty_slots,
                 profiles: profiles.clone(),
             }),
         };
@@ -143,12 +148,15 @@ impl Runtime {
         let listener = UnixListener::bind(&endpoint)?;
         crate::fileutil::set_mode(&endpoint, 0o600)?;
         let hello = json!({"version":1,"endpoint":endpoint,"instance":target.instance,
-            "profiles":self.target.owner_profile_digests()});
+            "pty_slots":pty_slots,"profiles":self.target.owner_profile_digests()});
         std::io::Write::write_all(
             &mut std::io::stdout().lock(),
             format!("{hello}\n").as_bytes(),
         )?;
 
+        // Reserve extra connections for the worker, pending opens and streams
+        // draining after exit. The guest enforces the exact profile limits.
+        let max_connections = usize::from(pty_slots) + 20;
         let mut sessions = JoinSet::new();
         loop {
             tokio::select! {
@@ -168,7 +176,7 @@ impl Runtime {
                         result.context("owner task failed")?;
                     }
                 }
-                accepted = listener.accept(), if sessions.len() < 24 => {
+                accepted = listener.accept(), if sessions.len() < max_connections => {
                     let (client, _) = accepted?;
                     if client.peer_cred()?.uid() == target.uid {
                         let current = target.clone();

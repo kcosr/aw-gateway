@@ -9,6 +9,7 @@ type = "podman"
 [targets.sandbox]
 image = "localhost/sandbox"
 mode = "ephemeral"
+# owner_pty_slots = 4  # Shared across PTY profiles. Set 0 to disable terminals.
 ephemeral_name = "sandbox-{session_id}"
 access = { method = "runtime_exec" }
 stop_when_idle = true

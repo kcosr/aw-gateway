@@ -158,6 +158,7 @@ fn advertised_digest_covers_defaulted_fields_in_canonical_order() {
     let dir = fixture();
     let result = command(&dir, &["targets", "--json"]).assert().success();
     let json: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(json[0]["owner_pty_slots"], 4);
     assert_eq!(
         json[0]["owner_profiles_sha256"],
         json!({"echo":"4c03d22eb600fae76db5d38401ee55b16ba33e2d286d332cda8a38cc0b963375","shell":"cfd043d04c1ccb21c8b96dd07f0f27e2801b8eb043ca00686a00ba0be22bf6b3"})
@@ -174,11 +175,57 @@ fn advertised_digest_covers_defaulted_fields_in_canonical_order() {
     .unwrap();
     let worker = command(&dir, &["targets", "--json"]).assert().success();
     let worker: serde_json::Value = serde_json::from_slice(&worker.get_output().stdout).unwrap();
+    assert_eq!(worker[0]["owner_pty_slots"], 0);
     assert_eq!(
         worker[0]["owner_profiles_sha256"],
         json!({"echo":json[0]["owner_profiles_sha256"]["echo"]})
     );
     assert!(!json.to_string().contains("/bin/bash"));
+}
+
+#[test]
+fn owner_pty_slots_are_inherited_bounded_and_independent_of_profile_identity() {
+    let dir = fixture();
+    let file = dir.path().join("gateway.toml");
+    let template = SAMPLE.replace(
+        "[targets.sandbox]",
+        r#"[target_templates.limit]
+owner_pty_slots = 6
+
+[targets.sandbox]
+use = ["limit"]"#,
+    );
+    let advertised = |input: &str| {
+        fs::write(&file, input).unwrap();
+        let result = command(&dir, &["targets", "--json"]).assert().success();
+        let value: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        value[0].clone()
+    };
+    let inherited = advertised(&template);
+    assert_eq!(inherited["owner_pty_slots"], 6);
+    for limit in [0, 1, 64] {
+        let cfg = template.replace("mode =", &format!("owner_pty_slots = {limit}\nmode ="));
+        let changed = advertised(&cfg);
+        assert_eq!(changed["owner_pty_slots"], limit);
+        assert_eq!(
+            changed["owner_profiles_sha256"],
+            inherited["owner_profiles_sha256"]
+        );
+    }
+    for cfg in [
+        template.replace("owner_pty_slots = 6", "owner_pty_slots = 65"),
+        template
+            .split_once("[targets.sandbox.owner_profiles")
+            .unwrap()
+            .0
+            .to_owned(),
+    ] {
+        fs::write(&file, cfg).unwrap();
+        command(&dir, &["config", "validate"])
+            .assert()
+            .failure()
+            .stderr(contains("owner_pty_slots"));
+    }
 }
 
 #[test]

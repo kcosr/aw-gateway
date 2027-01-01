@@ -49,7 +49,8 @@ help
 - `targets` lists configured targets without starting or inspecting guests.
   Use `targets --json` to see resource choices (`vars`), their bindings
   (`resource_vars`) and defaults (`resources`) where configured. For local
-  [owner targets](owner.md), it also reports `owner_profiles_sha256`.
+  [owner targets](owner.md), it also reports `owner_profiles_sha256` and
+  the effective `owner_pty_slots`.
 - `show-default` shows the effective default. `set-default` saves a per-user
   container selection. An exact target name wins, followed by a unique
   matching configured image. Image matching ignores a leading `localhost/`

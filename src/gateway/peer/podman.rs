@@ -100,9 +100,10 @@ pub(super) fn check(cfg: &GatewayConfig, target: &str) -> Result<()> {
         container_bootstrap_steps,
         container_agent,
         owner_profiles,
+        owner_pty_slots,
     } = cfg.effective_target(target)?;
     ensure!(
-        owner_profiles.is_none(),
+        owner_profiles.is_none() && owner_pty_slots.is_none(),
         "owner targets cannot be exported as build profiles"
     );
     let pinned = image

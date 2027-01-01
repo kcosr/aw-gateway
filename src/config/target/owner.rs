@@ -35,6 +35,10 @@ impl TargetConfig {
             "AW_GATEWAY_OWNER is reserved for the owner operation"
         );
         if self.owner_profiles.is_none() {
+            ensure!(
+                self.owner_pty_slots.is_none(),
+                "owner_pty_slots requires owner_profiles"
+            );
             return Ok(());
         }
         ensure!(
@@ -75,6 +79,16 @@ impl TargetConfig {
             "owner control environment is reserved"
         );
         Ok(())
+    }
+
+    pub(crate) fn owner_pty_limit(&self) -> Option<u16> {
+        self.owner_profiles.as_ref().map(|profiles| {
+            if profiles.values().any(|p| p.pty) {
+                self.owner_pty_slots.unwrap_or(4)
+            } else {
+                0
+            }
+        })
     }
 
     pub(crate) fn owner_profile_digests(&self) -> Option<BTreeMap<String, String>> {

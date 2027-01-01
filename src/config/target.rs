@@ -369,6 +369,8 @@ pub struct TargetConfigInput {
     pub container_agent: Option<ContainerAgentConfigInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_profiles: Option<BTreeMap<String, super::StreamProfile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_pty_slots: Option<u16>,
 }
 
 impl TargetConfigInput {
@@ -468,6 +470,9 @@ impl TargetConfigInput {
         }
         if let Some(container_home) = &later.container_home {
             self.container_home = Some(container_home.clone());
+        }
+        if let Some(slots) = later.owner_pty_slots {
+            self.owner_pty_slots = Some(slots);
         }
         if let Some(profiles) = &later.owner_profiles {
             // Profiles are an indivisible grant. Replacing one set cannot keep
@@ -639,6 +644,13 @@ impl TargetConfigInput {
         let empty = BTreeMap::new();
         let vars = self.vars.as_ref().unwrap_or(&empty);
         validate_declarations(target_name, vars)?;
+        if let Some(slots) = self.owner_pty_slots {
+            anyhow::ensure!(
+                slots <= crate::agent_control::MAX_OWNER_PTY_SLOTS,
+                "target {target_name:?} owner_pty_slots must be between 0 and {}",
+                crate::agent_control::MAX_OWNER_PTY_SLOTS
+            );
+        }
         if let Some(profiles) = &self.owner_profiles {
             owner::validate_profiles(profiles, kind)
                 .with_context(|| format!("target {target_name:?} owner_profiles"))?;
@@ -842,6 +854,7 @@ impl TargetConfigInput {
             container_bootstrap_steps,
             container_agent,
             owner_profiles: self.owner_profiles,
+            owner_pty_slots: self.owner_pty_slots,
         })
     }
 }
@@ -889,6 +902,8 @@ pub struct TargetConfig {
     pub container_agent: ContainerAgentConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_profiles: Option<BTreeMap<String, super::StreamProfile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_pty_slots: Option<u16>,
 }
 
 impl TargetConfig {

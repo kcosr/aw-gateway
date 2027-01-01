@@ -1280,6 +1280,9 @@ fn target_entries(
                             resources: policy.public_resources(),
                         })
                     }),
+                owner_pty_slots: (origin == Origin::LocalCli)
+                    .then(|| target.owner_pty_limit())
+                    .flatten(),
                 owner_profiles_sha256: (origin == Origin::LocalCli)
                     .then(|| target.owner_profile_digests())
                     .flatten(),

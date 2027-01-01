@@ -19,18 +19,17 @@ use tokio::time::{Duration, sleep};
 #[path = "stream.rs"]
 mod stream;
 
-const PTY_SLOTS: usize = 4;
-
 struct Enrollment {
     instance: String,
     profiles: BTreeMap<String, StreamProfile>,
+    terminals: Semaphore,
+    pty_slots: usize,
 }
 
 pub(super) struct Owner {
     who: SocketOwner,
     enrollment: OnceLock<Enrollment>,
     pipes: Semaphore,
-    terminals: Semaphore,
     children: Children,
 }
 
@@ -73,7 +72,6 @@ impl Owner {
             who,
             enrollment: OnceLock::new(),
             pipes: Semaphore::new(1),
-            terminals: Semaphore::new(PTY_SLOTS),
             children: Children::default(),
         }
     }
@@ -84,7 +82,14 @@ impl Owner {
             crate::config::validate_name("profile", name)?;
             profile.validate()?;
         }
+        ensure!(
+            params.pty_slots <= crate::agent_control::MAX_OWNER_PTY_SLOTS,
+            "invalid owner PTY limit"
+        );
+        let pty_slots = usize::from(params.pty_slots);
         let value = Enrollment {
+            terminals: Semaphore::new(pty_slots),
+            pty_slots,
             instance: crate::random::random_hex(16)?,
             profiles: params.profiles,
         };
@@ -120,12 +125,12 @@ impl Owner {
                 }
                 .await;
                 self.pipes.close();
-                self.terminals.close();
+                enrolled.terminals.close();
                 // Explicit handback permits only ordinary teardown. EOF or a
                 // dirty handback must stop even children that called setsid().
                 if !matches!(released, Ok(true))
                     || self.pipes.available_permits() != 1
-                    || self.terminals.available_permits() != PTY_SLOTS
+                    || enrolled.terminals.available_permits() != enrolled.pty_slots
                 {
                     exit_pid1_agent_process_for_state(state, ForcedExitStatus::Fatal);
                 }
@@ -150,7 +155,7 @@ impl Owner {
                     .context("unknown profile")?;
                 profile.validate_request(&params)?;
                 let slots = if profile.pty {
-                    &self.terminals
+                    &enrolled.terminals
                 } else {
                     &self.pipes
                 };
@@ -244,9 +249,11 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     fn profiles() -> OwnerParams {
-        serde_json::from_value(json!({"token":"TEST_ONLY","profiles":{"worker":{
-            "argv":["/bin/cat"],"cwd":"/work","pty":false,"required":true
-        }}}))
+        serde_json::from_value(
+            json!({"token":"TEST_ONLY","pty_slots":7,"profiles":{"worker":{
+                "argv":["/bin/cat"],"cwd":"/work","pty":false,"required":true
+            }}}),
+        )
         .unwrap()
     }
 
@@ -319,16 +326,25 @@ mod tests {
             uid: 1000,
             gid: 1000,
         });
-        let _active = match case.as_str() {
-            "worker" => Some(owner.pipes.try_acquire().unwrap()),
-            "terminal" => Some(owner.terminals.try_acquire().unwrap()),
-            "eof" => None,
-            _ => panic!("unknown test case"),
-        };
         let (mut client, server) = UnixStream::pair().unwrap();
         let serving = owner.serve(server, json!(1), ControlRequest::Own(profiles()), &state);
+        let owner = &owner;
         let lost = async move {
             while client.read_u8().await.unwrap() != b'\n' {}
+            let _active = match case.as_str() {
+                "worker" => Some(owner.pipes.try_acquire().unwrap()),
+                "terminal" => Some(
+                    owner
+                        .enrollment
+                        .get()
+                        .unwrap()
+                        .terminals
+                        .try_acquire()
+                        .unwrap(),
+                ),
+                "eof" => None,
+                _ => panic!("unknown test case"),
+            };
             if case != "eof" {
                 client.write_u8(1).await.unwrap();
                 assert!(client.read_u8().await.is_err(), "unexpected clean handback");
@@ -336,6 +352,21 @@ mod tests {
         };
         let _ = tokio::join!(serving, lost);
         panic!("agent survived owner loss or dirty handback");
+    }
+
+    #[test]
+    fn agent_checks_terminal_capacity_before_claiming_the_guest() {
+        let owner = Owner::new(SocketOwner {
+            uid: 1000,
+            gid: 1000,
+        });
+        let mut params = profiles();
+        params.pty_slots = crate::agent_control::MAX_OWNER_PTY_SLOTS + 1;
+        assert!(owner.enroll(params.clone()).is_err());
+        params.pty_slots = 0;
+        let enrolled = owner.enroll(params).unwrap();
+        assert!(enrolled.terminals.try_acquire().is_err());
+        assert!(owner.pipes.try_acquire().is_ok());
     }
 
     #[tokio::test]
@@ -356,15 +387,6 @@ mod tests {
             None,
         ));
         let (mut host, peer) = UnixStream::pair().unwrap();
-        let mut active = vec![];
-        for _ in 0..PTY_SLOTS {
-            active.push(owner.terminals.try_acquire().unwrap());
-        }
-        assert!(owner.terminals.try_acquire().is_err());
-        let worker = owner.pipes.try_acquire().unwrap();
-        assert!(owner.pipes.try_acquire().is_err());
-        drop(worker);
-        drop(active);
         let request = ControlRequest::Own(profiles());
         let serving = owner.serve(peer, json!(1), request, &state);
         let control = async {
@@ -380,6 +402,16 @@ mod tests {
             let pin = value["result"]["instance"].as_str().unwrap();
             assert_eq!(pin.len(), 32);
             assert_eq!(pin, owner.enrollment.get().unwrap().instance);
+            let terminals = &owner.enrollment.get().unwrap().terminals;
+            let mut active = vec![];
+            for _ in 0..7 {
+                active.push(terminals.try_acquire().unwrap());
+            }
+            assert!(terminals.try_acquire().is_err());
+            let worker = owner.pipes.try_acquire().unwrap();
+            assert!(owner.pipes.try_acquire().is_err());
+            drop(worker);
+            drop(active);
             assert!(owner.enroll(profiles()).is_err());
             let wrong = StreamParams {
                 token: "TEST_ONLY".into(),
@@ -402,7 +434,15 @@ mod tests {
         let (result, ()) = tokio::join!(serving, control);
         result.unwrap();
         assert!(owner.pipes.try_acquire().is_err());
-        assert!(owner.terminals.try_acquire().is_err());
+        assert!(
+            owner
+                .enrollment
+                .get()
+                .unwrap()
+                .terminals
+                .try_acquire()
+                .is_err()
+        );
         assert!(owner.enroll(profiles()).is_err());
     }
 
@@ -432,11 +472,12 @@ mod tests {
             }))
             .unwrap(),
         );
-        let instance = &owner.enroll(params).unwrap().instance;
+        let enrolled = owner.enroll(params).unwrap();
+        let instance = &enrolled.instance;
         let _worker = owner.pipes.try_acquire().unwrap();
-        for count in [0, PTY_SLOTS] {
+        for count in [0, enrolled.pty_slots] {
             let _held: Vec<_> = (0..count)
-                .map(|_| owner.terminals.try_acquire().unwrap())
+                .map(|_| enrolled.terminals.try_acquire().unwrap())
                 .collect();
             let (mut client, server) = UnixStream::pair().unwrap();
             let request = ControlRequest::OpenStream(StreamParams {
@@ -457,7 +498,10 @@ mod tests {
                 serde_json::from_str::<serde_json::Value>(&response).unwrap(),
                 json!({"id":"process","ok":true,"result":{"instance":instance,"refused":true}})
             );
-            assert_eq!(owner.terminals.available_permits(), PTY_SLOTS - count);
+            assert_eq!(
+                enrolled.terminals.available_permits(),
+                enrolled.pty_slots - count
+            );
             assert_eq!(owner.pipes.available_permits(), 0);
             assert!(owner.children.0.lock().unwrap().is_empty());
         }
