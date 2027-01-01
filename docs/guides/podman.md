@@ -104,8 +104,11 @@ config=examples/podman/gateway-runtime-exec.toml
 ## Prepare an owner target
 
 A local controller can use a separate [owner target](../../examples/podman/gateway-owner.toml)
-for a worker and up to four concurrent terminals. Build the Ubuntu image
-above. Add the matching Linux guest binary from the same build as the
+for a worker and concurrent terminals. The default is four terminals.
+Set [`owner_pty_slots`](../owner.md#configure-the-target) to change the
+limit or use zero to disable terminals. The worker has a separate slot.
+
+Build the Ubuntu image above. Add the matching Linux guest binary from the same build as the
 host Gateway, then validate the sample.
 
 ```bash
