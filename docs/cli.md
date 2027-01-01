@@ -375,9 +375,14 @@ automatically delete. Gateway refuses overlapping paths in either direction.
 Gateway also protects workspace state paths. If `workspace.state_dir` is
 `.` or starts with a variable, that protection covers the whole workspace.
 
-Receivers stage privately beside the destination. A new host destination
-requires exclusive rename support. Gateway tests this on the destination
-filesystem before starting a download. A new single file in the guest
+Receivers stage privately beside the destination. They check writes and
+close each file before publishing the transfer. Like a normal buffered
+copy, `cp` can finish while the OS still has data to write to disk.
+A successful copy does not guarantee persistence across power loss.
+
+A new host destination requires exclusive rename support. Gateway tests
+this on the destination filesystem before starting a download.
+A new single file in the guest
 requires hard-link support. A host download publishes
 only after verification and a successful guest command. An interrupted
 upload may have been published before the reply was lost. Inspect the

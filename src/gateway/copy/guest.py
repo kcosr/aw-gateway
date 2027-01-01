@@ -450,10 +450,11 @@ def unpack(stage, source, replacing):
                         data = read(min(CHUNK, size))
                         file.write(data)
                         size -= len(data)
+                    # Empty Python's buffer before setting mtime. Closing the
+                    # file must still succeed before the tree can be published.
                     file.flush()
                     private_mode(fd, 0o700 if kind == b"X" else 0o600)
                     os.utime(fd, ns=(os.fstat(fd).st_atime_ns, mtime))
-                    os.fsync(fd)
                     require(os.fstat(fd).st_mtime_ns == mtime, "io_error")
 
     require(budget.entries and source.read(32) == digest.digest())
