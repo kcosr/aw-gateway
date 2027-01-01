@@ -254,7 +254,7 @@ impl Runtime {
         })
     }
 
-    pub(super) fn record_path(&self, creation: &str) -> PathBuf {
+    pub(in crate::gateway) fn record_path(&self, creation: &str) -> PathBuf {
         directory(&self.identity.user, &self.cfg).join(format!("{creation}.json"))
     }
 
@@ -413,6 +413,43 @@ impl Runtime {
             record.save(self)?;
         }
         Ok(Some(id))
+    }
+
+    fn pending_owner_start(&self, creation: &str) -> anyhow::Result<Record> {
+        let record =
+            Record::read(&self.record_path(creation))?.context("missing owner startup record")?;
+        record.matches_runtime(self)?;
+        ensure!(
+            record.stage == Stage::Active,
+            "owner startup record changed"
+        );
+        Ok(record)
+    }
+
+    pub(in crate::gateway) fn pin_owner_start(
+        &self,
+        creation: &str,
+        id: &str,
+    ) -> anyhow::Result<()> {
+        let mut record = self.pending_owner_start(creation)?;
+        ensure!(record.runtime_id.is_none(), "owner instance already pinned");
+        record.check_runtime_id(self, id)?;
+        record.runtime_id = Some(id.to_owned());
+        record.save(self)
+    }
+
+    // If the owner dies during startup rollback, the next sweep can distinguish
+    // an interrupted removal from a create that has yet to finish.
+    pub(in crate::gateway) fn mark_owner_removing(
+        &self,
+        creation: &str,
+        inspect: &ContainerInspect,
+    ) -> anyhow::Result<()> {
+        let mut record = self.pending_owner_start(creation)?;
+        record.verify(self, inspect)?;
+        record.runtime_id = Some(inspect.id.clone());
+        record.stage = Stage::Removing;
+        record.save(self)
     }
 
     pub(in crate::gateway) fn admit_recovery(

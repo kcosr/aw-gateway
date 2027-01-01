@@ -101,6 +101,38 @@ config=examples/podman/gateway-runtime-exec.toml
 "$BIN_DIR/aw-gateway" --config "$config" stop ubuntu
 ```
 
+## Prepare an owner target
+
+A local controller can use a separate [owner target](../../examples/podman/gateway-owner.toml)
+for a worker and concurrent terminals. The default is four terminals.
+Set [`owner_pty_slots`](../owner.md#configure-the-target) to change the
+limit or use zero to disable terminals. The worker has a separate slot.
+
+Build the Ubuntu image above. Add the matching Linux guest binary from the same build as the
+host Gateway, then validate the sample.
+
+```bash
+(
+  set -eu
+  context=$(mktemp -d)
+  trap 'rm -rf "$context"' EXIT
+  cp "$BIN_DIR/aw-container-agent" "$context/"
+  podman build -t localhost/sandbox -f - "$context" <<'EOF'
+FROM localhost/aw-gateway/ubuntu-base:latest
+COPY aw-container-agent /usr/local/bin/
+EOF
+)
+config=examples/podman/gateway-owner.toml
+"$BIN_DIR/aw-gateway" --config "$config" config validate
+"$BIN_DIR/aw-gateway" --config "$config" targets --json
+```
+
+Run the controller under a non-root account with a writable
+`/run/user/<uid>` or choose a short private `control_sockets.host_dir`.
+The sample deletes its workspace after the session. Review the
+[owner protocol](../owner.md) for controller setup, profile verification
+and interrupted cleanup.
+
 ## Prepare for SSH
 
 Both SSH profiles use the container bootstrap to set up the session

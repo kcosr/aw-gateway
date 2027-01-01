@@ -27,7 +27,6 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 mod inspect_tests;
-#[cfg(feature = "peer")]
 mod instance;
 mod network;
 mod parse;
@@ -2147,7 +2146,16 @@ impl ContainerRuntime {
     fn podman_run_args(&self, spec: &ContainerRunSpec) -> Vec<String> {
         let mut args = vec![
             "-d".to_string(),
-            "--init".into(),
+            // Owner targets pin the agent socket to the inspected PID and the
+            // agent must own PID 1 to terminate the guest on caller loss.
+            if spec
+                .labels
+                .contains_key(crate::config::CONTAINER_OWNER_PROFILES_LABEL)
+            {
+                "--init=false".into()
+            } else {
+                "--init".into()
+            },
             "--userns=keep-id".into(),
             "--user".into(),
             "0:0".into(),

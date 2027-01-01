@@ -21,6 +21,8 @@ from the checkout or package root unless a guide says otherwise.
   between the host and a target without SSH.
 - [SSH and local access](ssh.md) covers client keys, managed accounts,
   listeners, direct ports and [transfer policy](ssh.md#transfer-policy-and-dispatch-permissions).
+- [Exclusive owner sessions](owner.md) let a local controller open concurrent
+  worker and terminal streams in an ephemeral Podman container.
 - [Named launches](launches.md) combine setup steps with a final command
   and validated inputs.
 - [HTTP API](http-api.md) covers listener setup, permissions, requests,

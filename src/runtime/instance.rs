@@ -1,12 +1,37 @@
 //! Separate create and attach steps for a guest with one durable owner.
-use super::{
-    ContainerExecSpec, ContainerRunSpec, ContainerRuntime, RunRejected, apply_command_env,
-};
+use super::{ContainerRunSpec, ContainerRuntime, RunRejected, apply_command_env};
 use anyhow::{Context, ensure};
 use std::process::Stdio;
-use tokio::process::Child;
 
 impl ContainerRuntime {
+    /// Ownership is exclusive across Gateway targets and runtime contexts.
+    /// Unlike the status listing, this query includes every context in the
+    /// selected Podman store and omits stopped containers.
+    pub(crate) async fn potential_workspace_mounts(
+        &self,
+    ) -> anyhow::Result<Vec<super::ManagedContainer>> {
+        ensure!(self.is_podman(), "owner requires Podman");
+        let output = self
+            .async_command()
+            .await?
+            .args([
+                "ps",
+                "--all",
+                "--filter",
+                "label=io.aw-gateway.gateway=true",
+                "--format",
+                "json",
+            ])
+            .output()
+            .await
+            .context("list Gateway workspace mounts")?;
+        ensure!(
+            output.status.success(),
+            "could not verify active workspace mounts"
+        );
+        super::parse::parse_possible_mounts(&output.stdout)
+    }
+
     /// Create a stopped guest and return its full ID. `RunRejected` means that
     /// Podman finished and refused. Any other error leaves the outcome unknown.
     pub(crate) async fn create_instance(&self, spec: &ContainerRunSpec) -> anyhow::Result<String> {
@@ -47,7 +72,11 @@ impl ContainerRuntime {
 
     /// Attach plain pipes. The child leads its own process group because
     /// rootless Podman can leave a helper holding these pipes after a kill.
-    pub(crate) async fn spawn_exec(&self, spec: &ContainerExecSpec) -> anyhow::Result<Child> {
+    #[cfg(feature = "peer")]
+    pub(crate) async fn spawn_exec(
+        &self,
+        spec: &super::ContainerExecSpec,
+    ) -> anyhow::Result<tokio::process::Child> {
         let mut command = self.async_command().await?;
         apply_command_env(&mut command, self.exec_env(spec));
         command

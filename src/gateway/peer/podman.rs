@@ -99,7 +99,13 @@ pub(super) fn check(cfg: &GatewayConfig, target: &str) -> Result<()> {
         host_steps,
         container_bootstrap_steps,
         container_agent,
+        owner_profiles,
+        owner_pty_slots,
     } = cfg.effective_target(target)?;
+    ensure!(
+        owner_profiles.is_none() && owner_pty_slots.is_none(),
+        "owner targets cannot be exported as build profiles"
+    );
     let pinned = image
         .rsplit_once("@sha256:")
         .is_some_and(|(_, digest)| digest.len() == 64 && lower_hex(digest));
@@ -520,7 +526,7 @@ async fn remove_workspace(runtime: &Runtime, pin: &Pin) -> Result<()> {
     // Probe the private locks. The guest could have forged or erased markers.
     drop((runtime.hold_session()?, runtime.hold_workspace()?));
     ensure!(!runtime.sessions_busy()?, "peer session is still in use");
-    let Some(_exclusive) = runtime.try_workspace_cleanup_lock()? else {
+    let Some(_exclusive) = runtime.try_workspace_cleanup_lock(None)? else {
         bail!("peer workspace is still in use");
     };
     runtime.remove_session_workspace().await?;

@@ -44,6 +44,9 @@ impl Runtime {
             ),
         ]);
         labels.extend(self.workspace_layout_labels());
+        if let Some(digest) = self.target.owner_profiles_sha256() {
+            labels.insert(crate::config::CONTAINER_OWNER_PROFILES_LABEL.into(), digest);
+        }
         if let Some(session_id) = &self.identity.session_id {
             labels.insert("io.aw-gateway.session_id".into(), session_id.clone());
         }
@@ -87,6 +90,14 @@ impl Runtime {
     pub(super) fn validate_labels(&self, inspect: &ContainerInspect) -> anyhow::Result<()> {
         self.validate_stable_labels(inspect)?;
         self.validate_access_label(inspect)?;
+        anyhow::ensure!(
+            inspect
+                .config
+                .labels
+                .get(crate::config::CONTAINER_OWNER_PROFILES_LABEL)
+                == self.target.owner_profiles_sha256().as_ref(),
+            "container owner profiles changed. Remove the existing container first"
+        );
         self.validate_workspace_layout_labels(inspect)
     }
 
@@ -118,6 +129,26 @@ impl Runtime {
                 self.identity.container_name
             ),
         }
+    }
+
+    pub(super) async fn ensure_workspace_unmounted(&self) -> anyhow::Result<()> {
+        let workspace = crate::paths::physical(&self.paths.workspace)?;
+        for container in self.container_runtime.potential_workspace_mounts().await? {
+            if let Some(other) = container.labels.get(WORKSPACE_SOURCE_LABEL) {
+                let mounted =
+                    crate::paths::physical(std::path::Path::new(other)).with_context(|| {
+                        format!(
+                            "resolve workspace for running container {:?}",
+                            container.name
+                        )
+                    })?;
+                anyhow::ensure!(
+                    mounted != workspace,
+                    "workspace is already mounted by a running Gateway container"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn workspace_layout_labels(&self) -> BTreeMap<String, String> {
@@ -180,8 +211,29 @@ impl Runtime {
             .agent_control_enabled()
             .then(|| self.ensure_control_token())
             .transpose()?;
+        if let Some(root) = &self.paths.control_sockets.owner_dir {
+            let private = root.canonicalize()?;
+            for path in std::iter::once(&self.paths.workspace)
+                .chain(prepared.mounts.iter().map(|m| &m.source))
+            {
+                if path == &self.paths.control_sockets.host_dir {
+                    continue;
+                }
+                let source = path.canonicalize()?;
+                anyhow::ensure!(
+                    !private.starts_with(&source) && !source.starts_with(&private),
+                    "guest mount overlaps private owner state"
+                );
+            }
+        }
         start.creation = self.prepare_recovery_start(None, prepared, start.for_session)?;
-        if self.needs_explicit_published_ssh_port() {
+        if self.target.owner_profiles.is_some() {
+            let creation = start
+                .creation
+                .as_deref()
+                .context("owner requires local Gateway recovery support")?;
+            self.bind_owner_workspace(creation)?;
+        } else if self.needs_explicit_published_ssh_port() {
             return self
                 .start_container_with_explicit_published_ssh_port(
                     identity_token.as_deref(),
@@ -198,6 +250,9 @@ impl Runtime {
             None,
         )?;
         self.label_recovery_start(&mut run_spec, start.creation.as_deref())?;
+        if self.target.owner_profiles.is_some() {
+            return start.start_owner(self, &run_spec, cancel).await;
+        }
         start.run_detached(self, &run_spec).await
     }
 
@@ -262,6 +317,9 @@ impl Runtime {
             );
         }
         env.extend(self.render_env_map(&self.target.container_env)?);
+        if self.target.owner_profiles.is_some() {
+            env.insert("AW_GATEWAY_OWNER".into(), "1".into());
+        }
         validate_bind_mount_path("workspace path", &self.paths.workspace)?;
         validate_bind_mount_path("container_home", &self.identity.container_home)?;
         let workspace_container_path = self.paths.workspace_container_path.clone();
@@ -575,6 +633,15 @@ impl Runtime {
             .map(|arg| self.render_value(arg))
             .collect::<anyhow::Result<Vec<_>>>()?;
         validate_container_core_args(self.container_runtime.kind(), &args)?;
+        if self.target.owner_profiles.is_some() {
+            anyhow::ensure!(
+                !args.iter().any(|arg| matches!(
+                    arg.split('=').next(),
+                    Some("--init" | "--entrypoint" | "--pid" | "--userns" | "--user" | "-u")
+                )),
+                "owner profiles require the standard agent entrypoint, user and PID namespace"
+            );
+        }
         if let Some(enabled) = self.target.network_enabled {
             validate_container_network_args(self.container_runtime.kind(), &args, enabled)?;
         }

@@ -48,13 +48,48 @@ impl FailedStartCleanup {
         runtime: &Runtime,
         spec: &ContainerRunSpec,
     ) -> anyhow::Result<()> {
-        let result = runtime.container_runtime.run_detached(spec).await;
+        self.creation_result(runtime.container_runtime.run_detached(spec).await)
+    }
+
+    fn creation_result<T>(&mut self, result: anyhow::Result<T>) -> anyhow::Result<T> {
         self.phase = match &result {
-            Ok(()) => StartPhase::Started,
+            Ok(_) => StartPhase::Started,
             Err(err) if err.is::<crate::runtime::RunRejected>() => StartPhase::Rejected,
             Err(_) => StartPhase::Uncertain,
         };
         result
+    }
+
+    /// A create that outlives the controller can only leave a stopped guest.
+    /// Bind its ID to the recovery record before issuing a separate start.
+    pub(super) async fn start_owner(
+        &mut self,
+        runtime: &Runtime,
+        spec: &ContainerRunSpec,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> anyhow::Result<()> {
+        let engine = &runtime.container_runtime;
+        engine.clone().validate_recovery_endpoint().await?;
+        let cancelled = || cancel.is_some_and(|token| token.is_cancelled());
+        ensure!(!cancelled(), "owner startup cancelled");
+        let id = self.creation_result(engine.create_instance(spec).await)?;
+        self.runtime_id = Some(id.clone());
+        let creation = self.creation.as_deref().context("missing owner creation")?;
+        runtime.pin_owner_start(creation, &id)?;
+        let (created, state) = engine
+            .inspect_instance(&id)
+            .await?
+            .context("owner container disappeared before start")?;
+        ensure!(
+            state == InstanceState::Created
+                && created.id == id
+                && runtime.creation_id(&created) == Some(creation),
+            "expected the newly created, stopped owner container"
+        );
+        runtime.validate_labels(&created)?;
+        runtime.validate_recovery_scope(&created)?;
+        ensure!(!cancelled(), "owner startup cancelled");
+        engine.start(&id).await
     }
 
     pub(super) async fn run_if_needed(self, runtime: &Runtime, session: Option<&mut SessionGuard>) {
@@ -117,7 +152,7 @@ impl FailedStartCleanup {
             // Rollback is complete. Release only this attempt's marker and
             // shared lock before checking whether the workspace is idle.
             session.release_workspace();
-            if let Err(err) = runtime.remove_idle_workspace().await {
+            if let Err(err) = runtime.remove_idle_workspace(None).await {
                 tracing::warn!(error = %err, "could not remove workspace after failed startup");
             }
         }
@@ -212,6 +247,9 @@ impl FailedStartCleanup {
             _ => anyhow::bail!("uncertain state after failed start"),
         }
         if runtime.target.remove_on_stop {
+            if runtime.target.owner_profiles.is_some() {
+                runtime.mark_owner_removing(creation, &inspect)?;
+            }
             engine.rm(id).await?;
             ensure!(
                 engine.inspect(id).await?.is_none() && engine.inspect(name).await?.is_none(),
@@ -279,11 +317,15 @@ impl Runtime {
         &self,
         start: &mut FailedStartCleanup,
     ) -> anyhow::Result<ContainerInspect> {
-        let inspect = self
+        let (inspect, state) = self
             .container_runtime
-            .inspect(&self.identity.container_name)
+            .inspect_instance(&self.identity.container_name)
             .await?
             .ok_or_else(ContainerNotFound::after_start)?;
+        ensure!(
+            self.target.owner_profiles.is_none() || state == InstanceState::Running,
+            "owner container is not running after start"
+        );
         if let Some(expected) = start.runtime_id.as_deref() {
             ensure!(inspect.id == expected, "container replaced during startup");
         } else {

@@ -94,6 +94,8 @@ identity of the `ubuntu` target.
 | Setting | Purpose |
 | --- | --- |
 | `access.method`, `local_ssh` | [SSH access or direct runtime execution](ssh.md). |
+| `owner_profiles` | [Exclusive owner sessions](owner.md) with independent worker pipes and PTYs on Linux Podman. |
+| `owner_pty_slots` | Maximum concurrent terminals per [owner session](owner.md). Accepts 0 through 64. Defaults to 4 with a PTY profile. |
 | `identity`, `container_user`, `container_home` | [Bootstrap and session identity](#container-identity). |
 | `workspace`, `container_mounts`, `control_sockets`, `host_socket_exposures` | [Host paths and socket access](#workspaces-and-control-sockets). |
 | `network_enabled`, `resources`, `vars` | [Guest networking and CPU and memory limits](resources.md). |
@@ -157,7 +159,10 @@ the example image.
 - `access.method` defaults to `"ssh"`. Configure an SSH endpoint for
   interactive SSH. With `access.method = "runtime_exec"`, Gateway disables
   managed SSH and uses the engine's exec operation for shells and commands.
-  See the [Podman example](guides/podman.md#run-without-ssh).
+  See the [Podman example](guides/podman.md#run-without-ssh). Adding
+  [`owner_profiles`](owner.md) reserves the target for the local `owner`
+  command. The agent then starts processes from those profiles and
+  ordinary command and shell access is disabled.
 - `container_agent.enabled` defaults to `true` and
   `container_bootstrap.enabled` to `false`. Without bootstrap, an
   agent-enabled image needs `aw-container-agent` on its path. With bootstrap,
@@ -322,7 +327,9 @@ container_dir = "/run/aw-gateway"
 
 Both directories must render to absolute paths. End `host_dir` with a
 dedicated `{runtime_id}` component. For fixed targets this is the target
-name. For ephemeral targets it is the session ID. Keep paths short so
+name. For ephemeral targets it is the session ID. [Owner targets](owner.md)
+also accept a final `{container_name}` component, with `owner.sock` on the
+host and `g/agent.sock` in the mounted subdirectory. Keep paths short so
 `agent.sock` and `ssh.sock` fit the platform's Unix socket limit.
 If different contexts can run the same target concurrently, include
 the context variables in the parent path to separate their sockets.

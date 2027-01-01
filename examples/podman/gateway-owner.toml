@@ -1,0 +1,39 @@
+# Local controller example. See docs/owner.md for the binary stream protocol.
+# Install the matching aw-container-agent in the image and provide /bin/cat and /bin/bash.
+schema_version = "1"
+default_target = "sandbox"
+
+[runtime]
+type = "podman"
+
+[targets.sandbox]
+image = "localhost/sandbox"
+mode = "ephemeral"
+# owner_pty_slots = 4  # Shared across PTY profiles. Set 0 to disable terminals.
+ephemeral_name = "sandbox-{session_id}"
+access = { method = "runtime_exec" }
+stop_when_idle = true
+remove_on_stop = true
+network_enabled = false
+container_user = "worker"
+container_home = "/work"
+container_env = { TOKIO_WORKER_THREADS = "2" }
+workspace = { path = ".cache/aw-gateway/sandbox-{session_id}", container_path = "/work", cleanup = "always" }
+control_sockets = { host_dir = "/run/user/{uid}/aw-owner/{container_name}", container_dir = "/run/aw-gateway" }
+idle_cleanup = { owner = "gateway", action = "exit_container", idle_grace = "0s" }
+container_agent = { enabled = true }
+runtime = { extra_run_args = ["--security-opt=no-new-privileges", "--pull=never"] }
+
+[targets.sandbox.owner_profiles.echo]
+argv = ["/bin/cat"]
+cwd = "/work"
+pty = false
+required = true
+
+[targets.sandbox.owner_profiles.shell]
+argv = ["/bin/bash", "--noprofile", "--norc", "-i"]
+cwd = "/work"
+env = { HOME = "/work", PATH = "/usr/bin:/bin", TERM = "xterm-256color" }
+allow_env = ["LANG"]
+pty = true
+required = false

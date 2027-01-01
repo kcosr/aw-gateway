@@ -282,6 +282,23 @@ async fn execute_copy(
     Ok(ExecutionOutcome::new(code))
 }
 
+pub(super) async fn run_owner(runtime: Runtime) -> anyhow::Result<ExecutionOutcome> {
+    runtime.check_owner()?;
+    let mut session = runtime.begin_operation_session();
+    let cancel = CancellationToken::new();
+    let operation = async {
+        let (marker, ready) = runtime
+            .start_session("owner", false, Some(&cancel), None)
+            .await?;
+        session.session = Some(marker);
+        runtime.serve_owner(&ready?, &cancel).await?;
+        Ok(ExecutionOutcome::new(0))
+    };
+    let foreground =
+        run_foreground_operation_session(operation, cancel.clone(), ForegroundKind::Command).await;
+    finish_foreground_operation(runtime, session, foreground).await
+}
+
 async fn run_operation_session(
     runtime: Runtime,
     session_spec: OperationSessionSpec,

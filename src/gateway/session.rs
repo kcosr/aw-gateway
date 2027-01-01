@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 impl Runtime {
@@ -53,20 +53,43 @@ impl Runtime {
 
     // Separate containers can render the same workspace. Serialize automatic
     // deletion with all users of that path, even if the guest erases markers.
-    fn workspace_lock_path(&self) -> PathBuf {
-        let path: PathBuf = self.paths.workspace.components().collect();
+    fn workspace_lock_path(&self) -> anyhow::Result<PathBuf> {
+        let path = crate::paths::physical(&self.paths.workspace)?;
         let key = Sha256::digest(path.as_os_str().as_encoded_bytes());
-        self.lifecycle_lock_path()
-            .with_file_name(format!("{key:x}.workspace"))
+        Ok(self
+            .lifecycle_lock_path()
+            .with_file_name(format!("{key:x}.workspace")))
     }
 
-    #[cfg(feature = "peer")]
     pub(super) fn hold_workspace(&self) -> anyhow::Result<FileLock> {
-        hold_session_lock(&self.workspace_lock_path())
+        hold_workspace_lock(&self.workspace_lock_path()?, false)
     }
 
-    pub(super) fn try_workspace_cleanup_lock(&self) -> anyhow::Result<Option<FileLock>> {
-        try_existing_lock(&self.workspace_lock_path())
+    // The exclusive marker holds this inode until teardown. Process death
+    // releases the OS lock, so also remember the existing recovery record.
+    // Recovery deletes that record only when the previous owner is settled.
+    pub(super) fn bind_owner_workspace(&self, creation: &str) -> anyhow::Result<()> {
+        let path = self.workspace_lock_path()?;
+        let record = self.record_path(creation);
+        let scope = record
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|v| v.to_str())
+            .context("missing recovery scope")?;
+        bind_workspace(&path, scope, creation)
+    }
+
+    pub(super) fn try_workspace_cleanup_lock(
+        &self,
+        retiring: Option<&str>,
+    ) -> anyhow::Result<Option<FileLock>> {
+        let path = self.workspace_lock_path()?;
+        let lock = try_existing_lock(&path)?;
+        if let Some(held) = &lock {
+            let current = retiring.map(|id| self.record_path(id));
+            check_owner_reservation(&held.file, &path, current.as_deref())?;
+        }
+        Ok(lock)
     }
 
     pub(super) fn has_live_markers(&self) -> anyhow::Result<bool> {
@@ -96,7 +119,7 @@ impl Runtime {
         kind: &str,
         launch: Option<&str>,
     ) -> anyhow::Result<SessionGuard> {
-        write_session_marker(self.session_marker_spec(kind, launch))
+        write_session_marker(self.session_marker_spec(kind, launch)?)
     }
 
     pub(super) async fn create_session_marker_async(
@@ -107,22 +130,26 @@ impl Runtime {
         let launch = launch_marker
             .then_some(self.identity.launch_name.as_deref())
             .flatten();
-        let spec = self.session_marker_spec(kind, launch);
+        let spec = self.session_marker_spec(kind, launch)?;
         tokio::task::spawn_blocking(move || write_session_marker(spec))
             .await
             .context("join session marker creation task")?
     }
 
-    fn session_marker_spec(&self, kind: &str, launch: Option<&str>) -> SessionMarkerSpec {
-        SessionMarkerSpec {
+    fn session_marker_spec(
+        &self,
+        kind: &str,
+        launch: Option<&str>,
+    ) -> anyhow::Result<SessionMarkerSpec> {
+        Ok(SessionMarkerSpec {
             dir: self.session_marker_dir(),
-            workspace_lock: self.workspace_lock_path(),
+            workspace_lock: self.workspace_lock_path()?,
             kind: kind.to_string(),
             container: self.identity.container_name.clone(),
             target: self.identity.target_name.clone(),
             launch: launch.map(str::to_string),
             context: self.context.as_map().clone(),
-        }
+        })
     }
 
     #[cfg(test)]
@@ -139,7 +166,19 @@ impl Runtime {
     }
 
     pub(super) fn session_marker_dir(&self) -> PathBuf {
-        self.paths.container_state_dir.join("sessions")
+        self.paths
+            .control_sockets
+            .owner_dir
+            .as_ref()
+            .unwrap_or(&self.paths.container_state_dir)
+            .join("sessions")
+    }
+
+    pub(super) fn prune_owner_markers(&self) {
+        let dir = self.session_marker_dir();
+        // This also removes stale records after a killed host process.
+        let _ = active_session_markers_from_dir(dir.clone(), self.context.clone());
+        let _ = std::fs::remove_dir(dir);
     }
 
     fn local_listener_status_path(&self) -> PathBuf {
@@ -245,6 +284,69 @@ fn open_lock(path: &Path, create: bool) -> anyhow::Result<File> {
     Ok(file)
 }
 
+// The lock stays in state/locks for the lifetime of the workspace. An
+// empty file denotes ordinary shared use. Each owner overwrites the same
+// fixed-width pair of hex identifiers before authorizing container creation.
+fn bind_workspace(path: &Path, scope: &str, creation: &str) -> anyhow::Result<()> {
+    let ids = format!("{scope}{creation}");
+    anyhow::ensure!(
+        scope.len() == 64 && creation.len() == 64 && ids.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid owner recovery identity"
+    );
+    let file = open_lock(path, false)?;
+    file.write_all_at(ids.as_bytes(), 0)?;
+    file.sync_all()?;
+    File::open(path.parent().context("missing lock directory")?)?.sync_all()?;
+    Ok(())
+}
+
+fn hold_workspace_lock(path: &Path, exclusive: bool) -> anyhow::Result<FileLock> {
+    let file = open_lock(path, true)?;
+    if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    }
+    .context("workspace is already in use")?;
+    check_owner_reservation(&file, path, None)?;
+    Ok(FileLock {
+        file,
+        lock_path: path.to_owned(),
+    })
+}
+
+// While finishing a tracked session, only its own record may still be live.
+fn check_owner_reservation(
+    file: &File,
+    path: &Path,
+    retiring: Option<&Path>,
+) -> anyhow::Result<()> {
+    let len = file.metadata()?.len();
+    if len != 0 {
+        anyhow::ensure!(len == 128, "incomplete owner reservation");
+        let mut ids = [0; 128];
+        file.read_exact_at(&mut ids, 0)?;
+        anyhow::ensure!(
+            ids.iter().all(u8::is_ascii_hexdigit),
+            "invalid owner reservation"
+        );
+        let (scope, id) = std::str::from_utf8(&ids)?.split_at(64);
+        let state = path
+            .parent()
+            .and_then(Path::parent)
+            .context("missing lock directory")?;
+        let recovery = state
+            .join("reconcile")
+            .join(scope)
+            .join(format!("{id}.json"));
+        anyhow::ensure!(
+            retiring == Some(recovery.as_path()) || !recovery.try_exists()?,
+            "previous workspace owner still needs cleanup"
+        );
+    }
+    Ok(())
+}
+
 fn hold_session_lock(path: &Path) -> anyhow::Result<FileLock> {
     let file = open_lock(path, true)?;
     file.try_lock_shared()
@@ -282,7 +384,7 @@ struct SessionMarkerSpec {
 }
 
 fn write_session_marker(spec: SessionMarkerSpec) -> anyhow::Result<SessionGuard> {
-    let workspace = hold_session_lock(&spec.workspace_lock)?;
+    let workspace = hold_workspace_lock(&spec.workspace_lock, spec.kind == "owner")?;
     paths::ensure_private_dir(&spec.dir)?;
     let id = generate_session_id_value()?;
     let path = spec.dir.join(format!("{id}.json"));
@@ -588,6 +690,36 @@ mod tests {
         assert!(try_existing_lock(&hold).is_err());
         drop(lifecycle);
         assert!(try_existing_lock(&path).unwrap().is_some());
+    }
+
+    #[test]
+    fn owners_exclude_other_session_ids_until_their_record_is_retired() {
+        let root = tempfile::tempdir().unwrap();
+        let lock = root.path().join("locks/shared.workspace");
+        let shared = hold_workspace_lock(&lock, false).unwrap();
+        assert!(hold_workspace_lock(&lock, true).is_err());
+        drop(shared);
+        let owner = hold_workspace_lock(&lock, true).unwrap();
+        assert!(hold_workspace_lock(&lock, true).is_err());
+        assert!(hold_workspace_lock(&lock, false).is_err());
+        let scope = "a".repeat(64);
+        let creation = "b".repeat(64);
+        let record = root
+            .path()
+            .join("reconcile")
+            .join(&scope)
+            .join(format!("{creation}.json"));
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "{}").unwrap();
+        bind_workspace(&lock, &scope, &creation).unwrap();
+        drop(owner);
+        for exclusive in [false, true] {
+            assert!(hold_workspace_lock(&lock, exclusive).is_err());
+        }
+        std::fs::remove_file(record).unwrap();
+        drop(hold_workspace_lock(&lock, true).unwrap());
+        std::fs::write(&lock, b"partial").unwrap();
+        assert!(hold_workspace_lock(&lock, false).is_err());
     }
 
     #[test]
