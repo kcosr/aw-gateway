@@ -4,6 +4,12 @@
 
 ### Added
 
+- Keep a worker and optional terminal sessions in one Linux Podman
+  container with [local workspace ownership](docs/owner.md). Configure
+  an exclusive target with `owner_profiles` and install the matching
+  `aw-container-agent`. Existing targets keep their current behavior.
+  ([#7](https://github.com/kcosr/aw-gateway/pull/7))
+
 - Send remote builds to an offline [Modal sandbox](docs/guides/peer-builds.md#build-on-modal)
   using the experimental `peer` build. Set `backend = "modal"` on the
   server profile and the client target. Both default to Podman. Only
