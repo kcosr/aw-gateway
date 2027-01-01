@@ -8,6 +8,7 @@
   Enable the `peer` Cargo feature on both ends to transfer files, run
   commands on Linux Podman and collect results after disconnecting. The
   feature replaces the HTTP listener in that build.
+  ([#5](https://github.com/kcosr/aw-gateway/pull/5))
 
 - Let managed SSH sessions and individual services raise their soft core
   limit up to the runtime's ceiling. Enable [core limits for development](docs/services.md#core-limits-for-development)
