@@ -1319,8 +1319,14 @@ async fn wait_shutdown_cancels_active_waits_after_grace() {
     let ws = Workspaces::default();
     let active = ws.executions.acquire(&ws.closing).unwrap();
     let token = ws.cancel_waits.child_token();
-    let shutdown_task = tokio::spawn(async move { ws.shutdown().await });
-    tokio::task::yield_now().await;
+    let server = ws.clone();
+    let shutdown_task = tokio::spawn(async move { server.shutdown().await });
+    ws.closing.cancelled().await;
+    // The drain has queued for all the permits. A late request should see
+    // shutdown even while a command is still using its grace period.
+    let late = ws.executions.acquire(&ws.closing).unwrap_err();
+    assert_eq!(late.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(late.code, ErrorCode::Unavailable);
     assert!(!token.is_cancelled());
     tokio::time::advance(WAIT_SHUTDOWN_GRACE).await;
     tokio::time::timeout(Duration::from_secs(1), token.cancelled())

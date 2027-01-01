@@ -77,18 +77,19 @@ impl<const N: u32> Default for Slots<N> {
 
 impl<const N: u32> Slots<N> {
     fn acquire(&self, closing: &CancellationToken) -> Result<OwnedSemaphorePermit, HttpError> {
-        let permit = self.0.clone().try_acquire_owned().map_err(|_| {
+        // Check after attempting admission. Either shutdown sees our permit or
+        // we see shutdown, even when the drain has claimed the available slots.
+        let permit = self.0.clone().try_acquire_owned();
+        if closing.is_cancelled() {
+            return Err(HttpError::unavailable());
+        }
+        permit.map_err(|_| {
             HttpError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 ErrorCode::Capacity,
                 "workspace operation limit reached",
             )
-        })?;
-        // Check after acquiring. Either shutdown sees the permit, or we see shutdown.
-        if closing.is_cancelled() {
-            return Err(HttpError::unavailable());
-        }
-        Ok(permit)
+        })
     }
 
     async fn drain(&self) {

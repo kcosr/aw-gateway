@@ -321,7 +321,9 @@ Set `mode` to `detach` to receive HTTP 202 after acceptance.
 HTTP 202 confirms acceptance only. Gateway runs the operation in the
 background. The `operation_id` helps correlate failures in server logs.
 There is no endpoint to retrieve the result or output later. Status shows
-the effects on the container and its sessions.
+the effects on the container and its sessions. Gateway does not wait for
+detached commands at shutdown. After a restart, use `status` and
+`reconcile` to check for containers that still need cleanup.
 
 ## Interactive terminal
 

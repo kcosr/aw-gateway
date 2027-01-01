@@ -8,8 +8,10 @@
   Replace the old shared or anonymous listener with named caller keys and
   target grants. Use one listener per Gateway state directory and separate
   callers for different permissions. Move workspace requests to
-  `/api/v2/workspaces/` and read
-  error codes from `error`. The standard binary includes both Podman and
+  `/api/v2/workspaces/` and read error codes from `error`. The listener
+  now accepts 32 concurrent workspace execution requests. Retry after
+  another request finishes if you receive HTTP 429.
+  The standard binary includes both Podman and
   Modal peer builds. This supersedes the build instructions in the #5
   and #6 entries below. Remove `--features peer` from build scripts.
   ([#10](https://github.com/kcosr/aw-gateway/pull/10))
