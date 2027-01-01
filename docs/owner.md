@@ -160,6 +160,13 @@ Concurrent opens, terminal sizes, custom working directories and environment
 overrides are refused. Wait for the successful final frame before starting
 another worker or handing back the owner.
 
+Pace input and keep reading both output streams. Gateway allows 15 seconds
+to finish each partial input frame or write it to the provider pipe. The
+guest supervisor allows 20 seconds for a blocked write to worker stdin.
+Either timeout ends the session. A queued cancel can wait behind a blocked
+write. Quiet workers can stay connected through heartbeats until their
+deadline. Provider idle expiry can occur before the local idle timer fires.
+
 The guest supervisor closes worker stdin after tag 3 and allows 15 seconds
 for exit. Only a zero exit with full stream delivery and provider-confirmed
 stdin EOF permits another open. Cancellation, worker failure, lost input or
@@ -198,7 +205,9 @@ ID before starting it. After a crash, the workspace stays reserved until
 cleanup of that creation is confirmed. Docker ownership binds recovery to
 the local Unix socket and Docker engine ID. If the daemon changes, restore
 the original engine and its configuration to verify removal. An empty
-inventory from a new engine cannot release the reservation.
+inventory from a new engine cannot release the reservation. If the original
+engine is permanently lost, keep that workspace isolated and use a fresh
+workspace until an operator can establish that the old guest is gone.
 
 After all streams finish, write the single byte `01` to the owner's stdin
 and wait for the CLI to exit. Exit zero confirms the agent accepted a
