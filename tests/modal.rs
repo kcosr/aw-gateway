@@ -7,6 +7,8 @@ mod bundle;
 mod lifecycle;
 #[path = "modal/networking.rs"]
 mod networking;
+#[path = "modal/owner.rs"]
+mod owner;
 #[cfg(feature = "peer")]
 #[path = "modal/peer.rs"]
 mod peer;

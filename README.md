@@ -16,9 +16,10 @@ the host CLI for [ephemeral builds on Modal](docs/guides/modal.md).
 The runtime provides isolation. Review the host commands, mounts,
 network access and credentials in a configuration before using it.
 
-For a local controller that needs a warm worker, configure an
-[exclusive workspace owner](docs/owner.md) on Linux with Podman or Docker. You can add
-interactive terminals later without changing the worker's profile.
+For a local controller that needs a warm workspace, configure an
+[exclusive owner](docs/owner.md). Linux Podman and Docker support a worker
+and independent terminals. A [Modal owner](docs/guides/modal.md#run-a-live-worker)
+can run one worker at a time in an offline VM.
 
 [Documentation](docs/README.md) · [Command line](docs/cli.md) ·
 [Configuration](docs/configuration.md) · [Changelog](CHANGELOG.md)

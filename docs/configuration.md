@@ -188,6 +188,12 @@ and `resources.memory_mib`. Variable requests need explicit ceilings
 (`cpu_limit` or `memory_limit_mib`). See [resource menus and units](guides/modal.md#choose-resources)
 and the [preview controller switch procedure](guides/modal.md#upgrade-or-roll-back-a-preview-controller).
 
+Adding `owner_profiles` reserves a Modal target for the local
+[`owner` command](guides/modal.md#run-a-live-worker). Set a default for
+each resource variable and keep networking disabled. Profiles must use
+`required = true`, `pty = false` and an absolute working directory at or
+below `modal.workdir`. Only zero is valid for `owner_pty_slots`.
+
 ## Delegated context
 
 Trusted callers can partition runtime identity with declared keys. Every

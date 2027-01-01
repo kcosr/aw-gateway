@@ -151,10 +151,7 @@ impl Runtime {
             gid: self.identity.user.gid,
         });
 
-        // A blocking tokio stdin thread would keep the command alive after agent loss.
-        let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
-        // SAFETY: the owned duplicate stays open and never changes during registration.
-        let input = unsafe { tokio::io::unix::AsyncFd::register(fd) }?;
+        let input = Controller::new()?;
         let listener = UnixListener::bind(&endpoint)?;
         crate::fileutil::set_mode(&endpoint, 0o600)?;
         let hello = json!({"version":1,"endpoint":endpoint,"instance":target.instance,
@@ -172,14 +169,10 @@ impl Runtime {
             tokio::select! {
                 _ = cancel.cancelled() => anyhow::bail!("owner interrupted"),
                 _ = owner.read_u8() => anyhow::bail!("agent connection lost"),
-                ready = input.readable() => {
-                    let _ready = ready?;
-                    let mut handback = [0u8; 1];
-                    // SAFETY: this is the only consumer and the buffer holds one writable byte.
-                    let n = unsafe { libc::read(input.as_raw_fd(), handback.as_mut_ptr().cast(), 1) };
-                    ensure!(n == 1 && handback == [1], "owner caller disconnected");
+                result = input.handback() => {
+                    result?;
                     break;
-                },
+                }
                 completed = sessions.join_next(), if !sessions.is_empty() => {
                     // A refused stream ends that connection. Do not expose request details.
                     if let Some(result) = completed {
@@ -210,33 +203,65 @@ impl Runtime {
     }
 }
 
-impl Owner {
-    fn request(&self, input: &[u8]) -> anyhow::Result<ControlEnvelope> {
-        let client: ClientRequest = serde_json::from_slice(input)?;
-        ensure!(client.instance == self.instance, "owner changed");
-        let profile = self
-            .profiles
-            .get(&client.profile)
-            .context("unknown profile")?;
-        let params = StreamParams {
-            token: self.token.clone(),
-            profile: client.profile,
-            instance: client.instance,
-            size: client.size,
-            env: client.env,
-            cwd: client.cwd,
-        };
-        profile.validate_request(&params)?;
-        Ok(ControlEnvelope {
-            id: json!("process"),
-            request: ControlRequest::OpenStream(params),
-        })
+// A blocking tokio stdin thread would keep the command alive after guest loss.
+pub(super) struct Controller(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>);
+
+impl Controller {
+    pub(super) fn new() -> anyhow::Result<Self> {
+        let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
+        // SAFETY: the owned duplicate stays open and never changes during registration.
+        Ok(Self(unsafe { tokio::io::unix::AsyncFd::register(fd) }?))
     }
 
+    pub(super) async fn handback(&self) -> anyhow::Result<()> {
+        let _ready = self.0.readable().await?;
+        let mut byte = [0u8; 1];
+        // SAFETY: this is the only consumer and the buffer holds one writable byte.
+        let n = unsafe { libc::read(self.0.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+        ensure!(n == 1 && byte == [1], "owner caller disconnected");
+        Ok(())
+    }
+}
+
+pub(super) async fn read_request(
+    client: &mut UnixStream,
+    instance: &str,
+    profiles: &BTreeMap<String, StreamProfile>,
+    token: &str,
+) -> anyhow::Result<StreamParams> {
+    let mut buf = vec![0; client.read_u16().await? as usize];
+    client.read_exact(&mut buf).await?;
+    decode_request(&buf, instance, profiles, token)
+}
+
+fn decode_request(
+    buf: &[u8],
+    instance: &str,
+    profiles: &BTreeMap<String, StreamProfile>,
+    token: &str,
+) -> anyhow::Result<StreamParams> {
+    let client: ClientRequest = serde_json::from_slice(buf)?;
+    ensure!(client.instance == instance, "owner changed");
+    let profile = profiles.get(&client.profile).context("unknown profile")?;
+    let params = StreamParams {
+        token: token.to_owned(),
+        profile: client.profile,
+        instance: client.instance,
+        size: client.size,
+        env: client.env,
+        cwd: client.cwd,
+    };
+    profile.validate_request(&params)?;
+    Ok(params)
+}
+
+impl Owner {
     async fn open(&self, client: &mut UnixStream) -> anyhow::Result<Option<BufReader<UnixStream>>> {
-        let mut buf = vec![0; client.read_u16().await? as usize];
-        client.read_exact(&mut buf).await?;
-        let request = self.request(&buf)?;
+        let params = read_request(client, &self.instance, &self.profiles, &self.token).await?;
+        let request = ControlEnvelope {
+            id: json!("process"),
+            request: ControlRequest::OpenStream(params),
+        };
         crate::runtime::socket_is_safe_for(&self.socket, self.uid, self.gid)?;
         let mut guest = UnixStream::connect(&self.socket).await?;
         verify_agent(&guest, Some(self.agent_pid))?;

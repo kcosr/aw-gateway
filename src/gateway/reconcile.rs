@@ -415,6 +415,7 @@ impl Runtime {
                 }
                 return Ok(());
             }
+            self.check_owner_engine().await?;
             self.finish_post_stop(record, None).await?;
             self.cleanup_published_ssh_port_state();
             self.cleanup_control_socket_dir();

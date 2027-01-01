@@ -1,8 +1,10 @@
+use super::super::{Action, Session, Streams, bridge, category};
 use super::*;
 use crate::config::{ModalConfig, ModalTarget, ResourceBindings, ResourcePlan, ResourceSelection};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::time::Duration;
@@ -286,7 +288,6 @@ fn checking_replacement_cannot_cross_capacity_authority_or_stop_fences() {
 
 #[test]
 fn a_failed_poll_can_only_project_current_local_resources() {
-    use super::super::Session;
     let root = tempfile::tempdir().unwrap();
     let store = fixture(root.path());
     let first = checking(&store, "job");
@@ -333,7 +334,6 @@ async fn a_generated_id_cannot_join_or_replace_an_existing_session() {
     if !crate::isolated_descriptor_test() {
         return;
     }
-    use super::super::{Action, Session, Streams, category};
     let root = tempfile::tempdir().unwrap();
     let store = fixture(root.path());
     let record = selected(checking(&store, "job").identity);
@@ -755,6 +755,358 @@ fn command_ack_and_failed_delivery_cannot_be_replaced_by_another_result() {
     let mut changed = forged.clone();
     changed.sandbox_id = Some("sb-other".into());
     assert!(meta.commit(&forged, &mut changed).is_err());
+}
+
+fn owner_target() -> ModalTarget {
+    let mut target = target();
+    target.owner_profiles = Some(BTreeMap::new());
+    target
+}
+
+fn owned(store: &Store, session: &str) -> Record {
+    let target = owner_target();
+    let selection = target.selection(&BTreeMap::new()).unwrap();
+    let id = checking(store, session).identity;
+    Record::new(id, &controller(), &target, &selection).unwrap()
+}
+
+/// The offline helper from the CLI suite stands in for the provider.
+fn provider(root: &Path) -> ModalConfig {
+    let root = root.canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let helper = root.join("helper");
+    crate::test_support::write_executable_fixture(
+        &helper,
+        include_bytes!("../../../../tests/modal/helper.py"),
+    );
+    let profile = root.join("profile.toml");
+    fs::write(&profile, "").unwrap();
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o600)).unwrap();
+    ModalConfig {
+        helper: Some(helper),
+        config_file: profile,
+        profile: "builder".into(),
+        environment: "development".into(),
+        app_id: "ap-Example".into(),
+        ..controller()
+    }
+}
+
+fn events(root: &Path, event: &str) -> usize {
+    let log = fs::read_to_string(root.join("events")).unwrap_or_default();
+    log.matches(&format!("\"event\": \"{event}\"")).count()
+}
+
+fn session<'a>(
+    store: &'a Store,
+    controller: &'a ModalConfig,
+    target: &'a ModalTarget,
+    id: &Identity,
+) -> Session<'a> {
+    Session {
+        store,
+        controller,
+        target: Some(target),
+        id: id.clone(),
+        operation_id: crate::random::random_hex(16).unwrap(),
+        service: None,
+    }
+}
+
+/// Run one worker as the owner command does, with a fresh operation ID.
+async fn work(
+    session: &mut Session<'_>,
+    record: &mut Record,
+    argv: &str,
+    stdout: File,
+) -> Result<i32> {
+    session.operation_id = crate::random::random_hex(16)?;
+    let sandbox_id = record.sandbox_id.clone().unwrap();
+    let argv: Vec<String> = argv.split(' ').map(String::from).collect();
+    let env = BTreeMap::new();
+    let job = bridge::Command {
+        sandbox_id: &sandbox_id,
+        argv: &argv,
+        env: &env,
+        cwd: "/work",
+    };
+    let mut stdin = tempfile::tempfile()?;
+    stdin.write_all(b"input")?;
+    stdin.rewind()?;
+    let streams = Streams {
+        stdin: Some(stdin),
+        stdout: Some(stdout),
+        stderr: Some(tempfile::tempfile()?),
+        ..Streams::default()
+    };
+    session.command(record, job, streams, None).await
+}
+
+#[test]
+fn an_owner_marker_is_durable_and_fixed_and_absent_from_ordinary_records() {
+    let root = tempfile::tempdir().unwrap();
+    let store = fixture(root.path());
+    let plain = checking(&store, "plain");
+    let record = owned(&store, "job");
+    assert_ne!(record.owner, owned(&store, "job").owner);
+    assert!(record.matches(&controller(), &owner_target()));
+    assert!(!record.matches(&controller(), &target()));
+    assert!(!plain.matches(&controller(), &owner_target()));
+
+    let _plain = store.try_operation(&plain.identity, true).unwrap().unwrap();
+    let _job = store
+        .try_operation(&record.identity, true)
+        .unwrap()
+        .unwrap();
+    let meta = store.metadata(false).unwrap().unwrap();
+    meta.reserve(&plain, 2).unwrap();
+    meta.reserve(&record, 2).unwrap();
+    let saved = |r: &Record| -> Value {
+        serde_json::from_slice(&fs::read(store.active(&r.identity.key())).unwrap()).unwrap()
+    };
+    assert!(saved(&plain)["record"].get("owner").is_none());
+    assert_eq!(saved(&record)["record"]["owner"], json!(record.owner));
+    assert_eq!(meta.get(&record.identity).unwrap().as_ref(), Some(&record));
+    let other = Some("b".repeat(32));
+    for (old, owner) in [(&record, None), (&record, other.clone()), (&plain, other)] {
+        let mut next = old.clone();
+        next.phase = Phase::Creating;
+        next.owner = owner;
+        assert!(meta.commit(old, &mut next).is_err());
+    }
+    let mut invalid = record.clone();
+    invalid.owner = Some("B".repeat(32));
+    files::write(&store.active(&record.identity.key()), &invalid).unwrap();
+    assert!(meta.get(&record.identity).is_err());
+}
+
+#[tokio::test]
+async fn ordinary_commands_cannot_enter_an_owned_session_under_any_configuration() {
+    if !crate::isolated_descriptor_test() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let store = fixture(root.path());
+    let record = owned(&store, "job");
+    let id = &record.identity;
+    let (controller, owner, ordinary) = (controller(), owner_target(), target());
+    let up = || Action::Up {
+        vars: BTreeMap::new(),
+        generated: false,
+    };
+    let exec = || Action::Exec {
+        launch: None,
+        argv: vec!["true".into()],
+        cwd: "/work".into(),
+        env: BTreeMap::new(),
+    };
+    let current = session(&store, &controller, &owner, id);
+    for action in [up(), exec()] {
+        let error = current
+            .foreground(action, Streams::stdio())
+            .await
+            .unwrap_err();
+        assert_eq!(category(&error), "owner_session");
+    }
+    assert!(!root.path().join("private").exists());
+
+    let live = store.try_operation(id, true).unwrap().unwrap();
+    store
+        .metadata(false)
+        .unwrap()
+        .unwrap()
+        .reserve(&record, 1)
+        .unwrap();
+    // The configuration may stop describing an owner while one is running.
+    let edited = session(&store, &controller, &ordinary, id);
+    for session in [&current, &edited] {
+        let error = session
+            .foreground(exec(), Streams::stdio())
+            .await
+            .unwrap_err();
+        assert_eq!(category(&error), "owner_session");
+        let seen = session.status().await.unwrap();
+        assert_eq!(seen.exit_code, 0);
+        assert_eq!(seen.status["next_action"], "wait");
+        assert_eq!(seen.status["cleanup_pending"], false);
+    }
+    drop(live);
+    for session in [&current, &edited] {
+        for action in [up(), exec()] {
+            let error = session
+                .foreground(action, Streams::stdio())
+                .await
+                .unwrap_err();
+            assert_eq!(category(&error), "owner_session");
+            assert_eq!(session.failed(&error).status["next_action"], "stop");
+        }
+        let seen = session.status().await.unwrap();
+        assert_eq!(seen.exit_code, 1);
+        assert_eq!(seen.status["reason"], "owner_lost");
+        assert_eq!(seen.status["next_action"], "stop");
+        assert_eq!(seen.status["cleanup_pending"], true);
+    }
+    let meta = store.metadata(false).unwrap().unwrap();
+    assert_eq!(meta.get(id).unwrap(), Some(record.clone()));
+}
+
+#[tokio::test]
+async fn an_owner_lost_during_startup_is_stopped_and_never_resumed() {
+    if !crate::isolated_descriptor_test() {
+        return;
+    }
+    for (point, phase) in [
+        ("", Phase::Checking),
+        ("before-create-id", Phase::Creating),
+        ("after-create-id", Phase::Starting),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let store = fixture(root.path());
+        let (controller, owner) = (provider(root.path()), owner_target());
+        let id = checking(&store, "job").identity;
+        let mut live = session(&store, &controller, &owner, &id);
+        live.service = Some(tokio_util::sync::CancellationToken::new());
+        let operation = store.try_operation(&id, true).unwrap().unwrap();
+        let selected = owner.selection(&BTreeMap::new()).unwrap();
+        let mut record = live.reserve(&operation, None, &selected).await.unwrap();
+        if phase != Phase::Checking {
+            fs::write(root.path().join("fault"), point).unwrap();
+            let reached = async {
+                while !root.path().join(point).exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                _ = live.provision(&mut record) => unreachable!("the helper is paused"),
+                _ = tokio::time::timeout(Duration::from_secs(10), reached) => {}
+            }
+            fs::write(root.path().join("fault"), "").unwrap();
+        }
+        drop(operation);
+
+        let saved = || {
+            let meta = store.metadata(false).unwrap().unwrap();
+            meta.get(&id).unwrap()
+        };
+        let record = saved().unwrap();
+        assert_eq!(record.phase, phase);
+        // Removing the target must not strand its guest either.
+        let mut later = session(&store, &controller, &owner, &id);
+        later.target = None;
+        let decision = later.reconcile_one(record.clone(), None, true).await;
+        assert_eq!(decision.unwrap(), "would_stop");
+        assert_eq!(saved().as_ref(), Some(&record));
+        let decision = later.reconcile_one(record.clone(), None, false).await;
+        assert_eq!(decision.unwrap(), "stopped");
+
+        let issued = usize::from(phase != Phase::Checking);
+        assert_eq!(events(root.path(), "terminate"), issued);
+        assert_eq!(events(root.path(), "issued-create"), issued);
+        assert_eq!(events(root.path(), "ready"), 0);
+        let meta = store.metadata(false).unwrap().unwrap();
+        assert!(meta.inventory().unwrap().is_empty());
+        let done = meta.receipt(&id).unwrap().unwrap();
+        assert_eq!(done.generation, record.generation);
+    }
+}
+
+#[tokio::test]
+async fn only_a_clean_worker_leaves_an_owned_guest_usable() {
+    if !crate::isolated_descriptor_test() {
+        return;
+    }
+    for (fault, argv, writable, reason, delivery, exit_code) in [
+        (
+            "",
+            "exit 7",
+            true,
+            "worker_failed",
+            Delivery::Complete,
+            Some(7),
+        ),
+        (
+            "",
+            "early-exit",
+            true,
+            "input_incomplete",
+            Delivery::InputIncomplete,
+            Some(0),
+        ),
+        (
+            "",
+            "echo",
+            false,
+            "output_incomplete",
+            Delivery::OutputIncomplete,
+            Some(0),
+        ),
+        (
+            "reject-exec-invalid",
+            "echo",
+            true,
+            "invalid",
+            Delivery::Rejected,
+            None,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let store = fixture(root.path());
+        let (controller, owner) = (provider(root.path()), owner_target());
+        let id = checking(&store, "job").identity;
+        let mut live = session(&store, &controller, &owner, &id);
+        live.service = Some(tokio_util::sync::CancellationToken::new());
+        let operation = store.try_operation(&id, true).unwrap().unwrap();
+        let selected = owner.selection(&BTreeMap::new()).unwrap();
+        let mut record = live.reserve(&operation, None, &selected).await.unwrap();
+        live.provision(&mut record).await.unwrap();
+        let sink = || tempfile::tempfile().unwrap();
+        let clean = work(&mut live, &mut record, "echo", sink()).await;
+        assert_eq!(clean.unwrap(), 0);
+        assert_eq!(record.phase, Phase::Ready);
+
+        fs::write(root.path().join("fault"), fault).unwrap();
+        let stdout = if writable {
+            sink()
+        } else {
+            File::open("/dev/null").unwrap()
+        };
+        let error = work(&mut live, &mut record, argv, stdout)
+            .await
+            .unwrap_err();
+        assert_eq!(category(&error), reason);
+        assert_eq!(record.reason.as_deref(), Some(reason));
+        assert_eq!(record.phase, Phase::Executing);
+        let command = record.command.as_ref().unwrap();
+        assert_eq!((command.delivery, command.exit_code), (delivery, exit_code));
+
+        // Neither another worker nor a journal edit can use this guest again.
+        fs::write(root.path().join("fault"), "").unwrap();
+        let failed = record.clone();
+        assert!(work(&mut live, &mut record, "echo", sink()).await.is_err());
+        assert_eq!(record, failed);
+        assert_eq!(events(root.path(), "issued-exec"), 2);
+        let mut reused = failed.clone();
+        reused.phase = Phase::Ready;
+        let meta = store.metadata(false).unwrap().unwrap();
+        assert!(meta.commit(&failed, &mut reused).is_err());
+        drop(meta);
+        drop(operation);
+
+        let ordinary = target();
+        let later = session(&store, &controller, &ordinary, &id);
+        let seen = later.status().await.unwrap();
+        assert_eq!(seen.status["reason"], "owner_lost");
+        assert_eq!(seen.status["next_action"], "stop");
+        assert_eq!(seen.status["busy"], false);
+        let decision = later.reconcile_one(failed, None, false).await;
+        assert_eq!(decision.unwrap(), "stopped");
+        assert_eq!(events(root.path(), "terminate"), 1);
+        let meta = store.metadata(false).unwrap().unwrap();
+        assert_eq!(
+            meta.receipt(&id).unwrap().unwrap().reason,
+            "user_terminated"
+        );
+    }
 }
 
 #[test]

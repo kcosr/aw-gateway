@@ -70,7 +70,7 @@ Several commands can use that ID.
 | --- | --- |
 | Fixed container | Use the target or its default. Omit `--session-id` on every command. |
 | Ephemeral container | `up`, `run`, `shell`, `launch` and `connect` generate a fresh 12-character lowercase hexadecimal ID unless supplied. Targeted `status`, `cp`, `stop` and `remove` require an explicit ID. |
-| [Modal VM](guides/modal.md) | Use the exact target or a launch bound to it. Only `up` provisions a session. Pass its ID on subsequent operations. Both `stop` and `remove` permanently discard the VM and its files. |
+| [Modal VM](guides/modal.md) | Use the exact target or a launch bound to it. Start a build session with `up` or an exclusive worker session with `owner`. Pass its ID on subsequent operations. Both `stop` and `remove` permanently discard the VM and its files. |
 
 Supply `--session-id ID` at creation for repeatable naming. IDs use 1–64
 ASCII letters, digits, `-`, `_` or `.`, excluding `.` and `..`. Start a container
@@ -132,9 +132,10 @@ launch show <name> [--json]
 launch <name> [--session-id ID] [--var key=value]... [-- <args...>]
 ```
 
-`owner` starts a dedicated ephemeral Linux Podman or Docker container and prints a
-single JSON line identifying its local endpoint. Use it from a controller
-with piped stdin and stdout. See the [owner protocol](owner.md).
+`owner` starts a dedicated ephemeral Podman or Docker container on Linux,
+or an [offline Modal VM](guides/modal.md#run-a-live-worker). It prints a
+single JSON line identifying its local endpoint. Use the [owner protocol](owner.md)
+from a controller with piped stdin and stdout. Modal supports one pipe at a time.
 
 `run` requires a command after `--`. `shell` opens the container's
 `identity.session_shell` via runtime exec on the local CLI. `--cwd`

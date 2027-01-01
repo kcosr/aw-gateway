@@ -7,7 +7,7 @@ use super::{Session, bridge, category, refused};
 use crate::config::{GatewayConfig, validate_modal_command};
 use crate::context::{RuntimeContext, validate_runtime_context};
 use crate::gateway::ops::builder::select_resources;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -261,22 +261,5 @@ async fn retire_in(store: &Store, cfg: &GatewayConfig, pin: &Pin) -> Result<()> 
     };
     pin.check_scope(store)?;
     let session = Session::service(cfg, store, pin, CancellationToken::new())?;
-    let current = || -> Result<(Option<String>, bool)> {
-        let meta = session.metadata()?;
-        Ok(match meta.receipt(&session.id)? {
-            Some(receipt) => (Some(receipt.generation), true),
-            None => (meta.get(&session.id)?.map(|r| r.generation), false),
-        })
-    };
-    let (found, ended) = current()?;
-    let found = found.context("the session's Modal record is missing")?;
-    ensure!(&found == generation, refused("ownership"));
-    if !ended {
-        session.stop().await?;
-        ensure!(
-            current()? == (Some(found), true),
-            refused("termination_unconfirmed")
-        );
-    }
-    Ok(())
+    session.terminate_generation(generation).await
 }

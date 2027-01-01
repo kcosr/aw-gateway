@@ -590,11 +590,11 @@ async fn operation_remove(
         };
         return Err(OperationError::operation_failed(anyhow::anyhow!(message)));
     }
+    runtime.check_owner_engine().await?;
     if !was_running {
         runtime.cleanup_control_socket_dir();
     }
     runtime.cleanup_published_ssh_port_state();
-    runtime.check_owner_engine().await?;
     if let Some(id) = runtime.creation_id(&inspect) {
         runtime.discard_recovery(id);
     }

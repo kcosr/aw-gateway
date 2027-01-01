@@ -23,6 +23,7 @@ mod container_ssh;
 mod idle_cleanup;
 mod local_ssh;
 mod owner;
+pub(super) use owner::{profile_digests, validate_profile_map};
 
 use container_ssh::overlay_target_container_ssh;
 pub use container_ssh::{

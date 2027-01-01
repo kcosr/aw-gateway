@@ -277,6 +277,10 @@ fn hosted<'a>(cfg: &'a GatewayConfig, target: &str) -> anyhow::Result<&'a ModalT
         .get(target)
         .context("backend = \"modal\" needs a Modal target")?;
     ensure!(
+        modal.owner_profiles.is_none(),
+        "owner targets cannot be exported as build profiles"
+    );
+    ensure!(
         !modal.network_enabled,
         "a hosted peer target must set network_enabled = false"
     );
@@ -979,6 +983,17 @@ vars.goal = { type = "enum", values = ["all", "test"], default = "all" }
             let error = format!("{:#}", policy.validate(&cfg).unwrap_err());
             assert!(error.contains(expected), "{expected}: {error}");
         }
+        // A target reserved for a local owner is never offered to callers.
+        let owned = format!(
+            "{}[targets.cloud.owner_profiles.agent]\nargv = [\"/usr/bin/agent\"]\ncwd = \"/work\"\npty = false\nrequired = true\n",
+            HOSTED.split_once("[launches.compile]").unwrap().0
+        );
+        let cfg = gateway(dir.path(), &owned);
+        let error = format!("{:#}", policy.validate(&cfg).unwrap_err());
+        assert!(
+            error.contains("owner targets cannot be exported"),
+            "{error}"
+        );
         // The backend is stated, never inferred from the kind of target.
         for (text, expected) in [
             (

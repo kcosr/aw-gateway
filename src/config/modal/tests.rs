@@ -452,3 +452,282 @@ fn rendered_modal_command_checks_byte_budget_and_paths_without_interpolation() {
         assert!(validate_modal_command(&valid, None, &env).is_err());
     }
 }
+
+const OWNER_TARGET: &str = r#"
+[targets.worker]
+kind = "modal"
+mode = "ephemeral"
+image = "im-EXAMPLE"
+max_lifetime = "2h"
+owner_pty_slots = 0
+resources = { cpu = 1, memory_mib = 1024 }
+
+[targets.worker.modal]
+workdir = "/work"
+idle_timeout = "10m"
+exec_timeout = "1h"
+max_sandboxes = 1
+"#;
+const AGENT: &str = r#"
+[targets.worker.owner_profiles.agent]
+argv = ["/usr/local/bin/agent", "--stdio"]
+cwd = "/work/src"
+env = { HOME = "/work" }
+pty = false
+required = true
+"#;
+// The worker from the container owner example.
+const ECHO: &str = r#"
+[targets.worker.owner_profiles.echo]
+argv = ["/bin/cat"]
+cwd = "/work"
+pty = false
+required = true
+"#;
+
+fn owner() -> String {
+    format!("schema_version = \"1\"\n{CONTROLLER}{OWNER_TARGET}{AGENT}")
+}
+
+/// Apply one edit that must take effect, then expect a refusal naming the rule.
+fn refused(source: &str, from: &str, to: &str, rule: &str) {
+    assert!(source.contains(from), "{from}");
+    let error = format!("{:#}", parse(&source.replace(from, to)).unwrap_err());
+    assert!(error.contains(rule), "{to}: {error}");
+}
+
+#[test]
+fn a_modal_owner_target_carries_only_static_pipe_workers_inside_its_workdir() {
+    let cfg = parse(&(owner() + TARGET)).unwrap();
+    let worker = &cfg.modal_targets()["worker"];
+    let profiles = worker.owner_profiles.as_ref().unwrap();
+    assert_eq!(profiles.keys().collect::<Vec<_>>(), ["agent"]);
+    assert_eq!(profiles["agent"].env["HOME"], "/work");
+    assert_eq!(worker.owner_pty_limit(), Some(0));
+    // An ordinary Modal target in the same file stays ordinary.
+    let builder = &cfg.modal_targets()["builder"];
+    assert_eq!(builder.owner_profiles, None);
+    assert_eq!(builder.owner_pty_limit(), None);
+    assert_eq!(builder.owner_profile_digests(), None);
+    // The limit is optional and the directory may be the workdir itself.
+    parse(&owner().replace("owner_pty_slots = 0\n", "")).unwrap();
+    parse(&owner().replace("cwd = \"/work/src\"", "cwd = \"/work\"")).unwrap();
+
+    let source = owner();
+    let pipe = "pty = false\nrequired = true";
+    for (from, to, rule) in [
+        // No terminal, optional process or caller-supplied environment.
+        (pipe, "pty = true\nrequired = false", "required pipe worker"),
+        (pipe, "pty = false\nrequired = false", "owner_profiles"),
+        (
+            pipe,
+            "allow_env = [\"LANG\"]\npty = false\nrequired = true",
+            "owner_profiles",
+        ),
+        (
+            "owner_pty_slots = 0",
+            "owner_pty_slots = 1",
+            "owner_pty_slots",
+        ),
+        (
+            "owner_pty_slots = 0",
+            "owner_pty_slots = 64",
+            "owner_pty_slots",
+        ),
+        // The command, directory and environment are fixed and well formed.
+        ("\"/usr/local/bin/agent\"", "\"agent\"", "owner_profiles"),
+        ("cwd = \"/work/src\"", "cwd = \"/srv/src\"", "modal.workdir"),
+        (
+            "cwd = \"/work/src\"",
+            "cwd = \"/workspace\"",
+            "modal.workdir",
+        ),
+        (
+            "cwd = \"/work/src\"",
+            "cwd = \"/work/./src\"",
+            "owner_profiles",
+        ),
+        (
+            "cwd = \"/work/src\"",
+            "cwd = \"/work/src/\"",
+            "owner_profiles",
+        ),
+        (
+            "HOME = \"/work\"",
+            "MODAL_TOKEN_ID = \"x\"",
+            "owner_profiles",
+        ),
+        ("HOME = \"/work\"", "AW_SCOPE = \"x\"", "owner_profiles"),
+        // A profile is a named table and the set is never empty.
+        (
+            AGENT,
+            "\n[targets.worker.owner_profiles]\n",
+            "owner profiles must be nonempty",
+        ),
+        (
+            AGENT,
+            "\n[targets.worker.owner_profiles]\nagent = [[\"/bin/cat\"], \"/work\", {}, [], false, true]\n",
+            "worker",
+        ),
+        (AGENT, "", "owner_pty_slots requires owner_profiles"),
+        // The guest stays offline.
+        (
+            "owner_pty_slots = 0",
+            "owner_pty_slots = 0\nnetwork_enabled = true",
+            "network_enabled = false",
+        ),
+    ] {
+        refused(&source, from, to, rule);
+    }
+    let large = format!("HOME = \"{}\"", "x".repeat(33 * 1024));
+    refused(&source, "HOME = \"/work\"", &large, "fit in 32 KiB");
+}
+
+#[test]
+fn modal_owner_profiles_pass_through_modal_templates_as_one_set() {
+    let source = format!(
+        r#"schema_version = "1"
+{CONTROLLER}
+[target_templates.hosted]
+kind = "modal"
+mode = "ephemeral"
+image = "im-EXAMPLE"
+max_lifetime = "2h"
+owner_pty_slots = 0
+resources = {{ cpu = 1, memory_mib = 1024 }}
+modal = {{ workdir = "/work", idle_timeout = "10m", exec_timeout = "1h", max_sandboxes = 1 }}
+
+[target_templates.hosted.owner_profiles.agent]
+argv = ["/usr/local/bin/agent"]
+cwd = "/work"
+env = {{ HOME = "/work", MODE = "template" }}
+pty = false
+required = true
+
+[targets.inherits]
+kind = "modal"
+use = ["hosted"]
+
+[targets.replaces]
+kind = "modal"
+use = ["hosted"]
+
+[targets.replaces.owner_profiles.other]
+argv = ["/usr/local/bin/other"]
+cwd = "/work/other"
+pty = false
+required = true
+{TARGET}"#
+    );
+    let cfg = parse(&source).unwrap();
+    let targets = cfg.modal_targets();
+    let inherited = targets["inherits"].owner_profiles.as_ref().unwrap();
+    assert_eq!(inherited["agent"].env["MODE"], "template");
+    assert_eq!(targets["inherits"].owner_pty_limit(), Some(0));
+    // A target's own set replaces the template's. Nothing is merged in.
+    let replaced = targets["replaces"].owner_profiles.as_ref().unwrap();
+    assert_eq!(replaced.keys().collect::<Vec<_>>(), ["other"]);
+    assert!(replaced["other"].env.is_empty());
+    // A target that names no owner template is unaffected.
+    assert_eq!(targets["builder"].owner_profiles, None);
+
+    // The effective target is checked after inheritance.
+    refused(
+        &source,
+        "cwd = \"/work/other\"",
+        "cwd = \"/srv/other\"",
+        "modal.workdir",
+    );
+    refused(
+        &source,
+        "[targets.replaces]\nkind = \"modal\"",
+        "[targets.replaces]\nkind = \"modal\"\nnetwork_enabled = true",
+        "network_enabled = false",
+    );
+    // A template is held to the same rules before any target uses it.
+    refused(
+        &source,
+        "owner_pty_slots = 0",
+        "owner_pty_slots = 4",
+        "owner_pty_slots",
+    );
+    // Owner settings never cross between container and Modal declarations.
+    refused(
+        &source,
+        "[target_templates.hosted]\nkind = \"modal\"",
+        "[target_templates.hosted]",
+        "hosted",
+    );
+}
+
+#[test]
+fn a_modal_owner_needs_default_resources_and_cannot_back_a_launch() {
+    let resources = r#"
+[targets.worker.vars.cpu]
+type = "enum"
+values = ["2", "4"]
+default = "4"
+
+[targets.worker.resources]
+cpu = "{var.cpu}"
+cpu_limit = 16
+memory_mib = 8192
+memory_limit_mib = 32768
+"#;
+    let source = owner().replace("resources = { cpu = 1, memory_mib = 1024 }", "") + resources;
+    let cfg = parse(&source).unwrap();
+    let worker = &cfg.modal_targets()["worker"];
+    let defaults = BTreeMap::from([("cpu".to_owned(), "4".to_owned())]);
+    worker.selection(&defaults).unwrap();
+    // The owner command offers no way to choose a resource.
+    refused(
+        &source,
+        "default = \"4\"",
+        "required = true",
+        "default for resource variable \"cpu\"",
+    );
+    // The same variable remains a caller's choice on an ordinary target.
+    parse(
+        &source
+            .replace(AGENT, "")
+            .replace("owner_pty_slots = 0\n", "")
+            .replace("default = \"4\"", "required = true"),
+    )
+    .unwrap();
+
+    let launch = LAUNCH.replace("builder", "worker");
+    let error = format!("{:#}", parse(&(source.clone() + &launch)).unwrap_err());
+    assert!(error.contains("exclusive owner target"), "{error}");
+    parse(&(source + TARGET + LAUNCH)).unwrap();
+}
+
+#[test]
+fn a_profile_digest_depends_only_on_the_profile() {
+    let digests = |profiles: &str| {
+        let source = format!("schema_version = \"1\"\n{CONTROLLER}{OWNER_TARGET}{profiles}");
+        let cfg = parse(&source).unwrap();
+        cfg.modal_targets()["worker"]
+            .owner_profile_digests()
+            .unwrap()
+    };
+    let alone = digests(ECHO);
+    let together = digests(&format!("{ECHO}{AGENT}"));
+    assert_eq!(together.keys().collect::<Vec<_>>(), ["agent", "echo"]);
+    assert_eq!(together["echo"], alone["echo"]);
+    assert_ne!(together["echo"], together["agent"]);
+    let changed = digests(&ECHO.replace("/bin/cat", "/bin/tee"));
+    assert_ne!(changed["echo"], alone["echo"]);
+
+    // The same worker has the same digest on a container owner target.
+    #[cfg(target_os = "linux")]
+    {
+        let local: GatewayConfig =
+            toml::from_str(include_str!("../../../examples/podman/gateway-owner.toml")).unwrap();
+        let local = local
+            .effective_target("sandbox")
+            .unwrap()
+            .owner_profile_digests()
+            .unwrap();
+        assert_eq!(alone["echo"], local["echo"]);
+    }
+}

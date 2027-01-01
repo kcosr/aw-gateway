@@ -99,7 +99,7 @@ impl Session<'_> {
         reserve(&self.metadata()?)
     }
 
-    async fn reconcile_one(
+    pub(super) async fn reconcile_one(
         &self,
         mut record: Record,
         receipt: Option<store::Receipt>,
@@ -119,6 +119,16 @@ impl Session<'_> {
             });
         }
         self.require_current(&record)?;
+        if record.owner.is_some() {
+            // The free lock proves that the owner is gone. Its guest may hold
+            // part of an unfinished job, so stop it in any phase and under any
+            // current configuration. Never resume it or rejoin its command.
+            if dry {
+                return Ok("would_stop");
+            }
+            self.stop().await?;
+            return Ok("stopped");
+        }
         if record.phase == Phase::Checking {
             if !dry {
                 self.metadata()?.discard(&record)?;
@@ -222,11 +232,15 @@ pub(in crate::gateway) async fn reconcile(
                 if let Ok(Some(meta)) = store.metadata(false)
                     && let Ok(r) = meta.get(&id)
                 {
-                    pending = r.as_ref().is_some_and(stopping);
+                    pending = r.is_some_and(|r| {
+                        let locked = meta.busy(&id).unwrap_or(true);
+                        super::projection::cleanup_pending(&r, locked)
+                    });
                 }
                 ("error", Some(category(&e)))
             }
         };
+        pending |= decision == "would_stop";
         results.push(json!({"kind":"modal", "target":id.target,"session_id":id.session_id,
              "decision":decision, "reason":reason,"cleanup_pending":pending && !matches!(decision,"stopped"|"retired")}));
     }

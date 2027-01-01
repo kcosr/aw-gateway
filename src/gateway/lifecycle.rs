@@ -485,6 +485,7 @@ impl Runtime {
                 }
                 anyhow::bail!("container changed during stop");
             }
+            self.check_owner_engine().await?;
             self.cleanup_published_ssh_port_state();
         } else if let Some(current) = self
             .container_runtime

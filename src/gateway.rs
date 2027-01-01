@@ -215,8 +215,12 @@ pub async fn run_with_context(args: GatewayArgs, context: RuntimeContext) -> any
             up.json,
         ),
         Some(GatewayCommand::Owner(owner)) => {
+            let cfg = cfg?;
+            if cfg.modal_targets().contains_key(&owner.target) {
+                return modal::owner::run(&cfg, &context, &owner.target, &owner.session_id).await;
+            }
             let runtime = Runtime::from_config(
-                cfg?,
+                cfg,
                 Some(&owner.target),
                 Some(owner.session_id),
                 false,
@@ -1300,6 +1304,8 @@ fn target_entries(
                 image: target.image.clone(),
                 backend: model::TargetBackend::Modal {
                     kind: "modal",
+                    owner_pty_slots: target.owner_pty_limit(),
+                    owner_profiles_sha256: target.owner_profile_digests(),
                     vars: variable_metadata(&target.vars),
                     resource_vars: target.public_bindings(),
                     resources: target.public_resources(),

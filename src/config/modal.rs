@@ -2,14 +2,15 @@
 use super::resources::{
     BoundResources, ResourcesInput, target_vars, validate_declarations, validate_menu,
 };
+use super::target::{profile_digests, validate_profile_map};
 use super::{
-    LaunchVarConfig, ResourceSelection, TargetConfigInput, TargetMode, TemplateChainResolver,
-    parse_duration, validation::*,
+    LaunchVarConfig, LaunchVarValue, ResourceSelection, StreamProfile, TargetConfigInput,
+    TargetMode, TemplateChainResolver, parse_duration, validation::*,
 };
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser::SerializeMap};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// A single namespace for each of the two sections, partitioned before
@@ -48,6 +49,14 @@ struct ModalInput {
     resources: Option<ResourcesInput>,
     #[serde(default, deserialize_with = "optional_table")]
     modal: Option<ModalOptions>,
+    #[serde(
+        default,
+        deserialize_with = "profile_tables",
+        skip_serializing_if = "Option::is_none"
+    )]
+    owner_profiles: Option<BTreeMap<String, StreamProfile>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_pty_slots: Option<u16>,
 }
 
 // Serde can deserialize a struct positionally. The configuration contract
@@ -61,6 +70,40 @@ where
         .try_into()
         .map(Some)
         .map_err(de::Error::custom)
+}
+
+// Each profile is a named table for the same reason.
+fn profile_tables<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, StreamProfile>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    BTreeMap::<String, toml::Table>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(name, table)| {
+            table
+                .try_into()
+                .map(|profile| (name, profile))
+                .map_err(de::Error::custom)
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+// A hosted owner relays one pipe worker. Nothing in the guest can supervise
+// a terminal or apply a caller's environment, so every value is configured.
+fn validate_worker_profiles(profiles: &BTreeMap<String, StreamProfile>) -> anyhow::Result<()> {
+    validate_profile_map(profiles)?;
+    for (name, profile) in profiles {
+        ensure!(
+            profile.required && !profile.pty && profile.allow_env.is_empty(),
+            "profile {name:?} must be a required pipe worker without caller environment"
+        );
+        validate_modal_command(&profile.argv, Some(profile.cwd.as_str()), &profile.env)
+            .with_context(|| format!("profile {name:?}"))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -82,6 +125,8 @@ pub struct ModalTarget {
     pub exec_timeout: Duration,
     pub max_sandboxes: usize,
     pub vars: BTreeMap<String, LaunchVarConfig>,
+    /// Present on a target reserved for the local owner command.
+    pub owner_profiles: Option<BTreeMap<String, StreamProfile>>,
     resources: BoundResources,
 }
 
@@ -309,6 +354,13 @@ impl ModalInput {
                 "modal.max_sandboxes must be positive"
             );
         }
+        ensure!(
+            self.owner_pty_slots.is_none_or(|slots| slots == 0),
+            "owner_pty_slots must be 0: a Modal owner has no terminals"
+        );
+        if let Some(profiles) = &self.owner_profiles {
+            validate_worker_profiles(profiles).context("owner_profiles")?;
+        }
         let empty = BTreeMap::new();
         let vars = self.vars.as_ref().unwrap_or(&empty);
         validate_declarations(owner, vars)?;
@@ -336,11 +388,21 @@ impl ModalInput {
         if let Some(vars) = &later.vars {
             self.vars.get_or_insert_default().extend(vars.clone());
         }
+        if let Some(profiles) = &later.owner_profiles {
+            // Profiles are an indivisible grant, as on a container target. A
+            // later set never keeps an inherited command or environment.
+            self.owner_profiles = Some(profiles.clone());
+        }
+        self.owner_pty_slots = later.owner_pty_slots.or(self.owner_pty_slots);
         Ok(self)
     }
 
     fn into_target(self) -> anyhow::Result<ModalTarget> {
         self.mode.context("mode = \"ephemeral\" is required")?;
+        ensure!(
+            self.owner_profiles.is_some() || self.owner_pty_slots.is_none(),
+            "owner_pty_slots requires owner_profiles"
+        );
         let modal = self.modal.unwrap_or_default();
         let mut vars = self.vars.unwrap_or_default();
         let resources = self.resources.unwrap_or_default().bind(&mut vars)?;
@@ -363,8 +425,10 @@ impl ModalInput {
                 .max_sandboxes
                 .context("modal.max_sandboxes is required")?,
             vars,
+            owner_profiles: self.owner_profiles,
             resources,
         };
+        target.validate_owner()?;
         ensure!(
             target.idle_timeout < target.max_lifetime,
             "modal.idle_timeout must be shorter than max_lifetime"
@@ -392,6 +456,45 @@ impl ModalTarget {
 
     pub fn public_bindings(&self) -> serde_json::Value {
         self.resources.public_bindings()
+    }
+
+    /// One digest per profile, computed as on a container owner target.
+    pub fn owner_profile_digests(&self) -> Option<BTreeMap<String, String>> {
+        self.owner_profiles.as_ref().map(profile_digests)
+    }
+
+    /// An owner target admits no terminals on Modal.
+    pub fn owner_pty_limit(&self) -> Option<u16> {
+        self.owner_profiles.as_ref().map(|_| 0)
+    }
+
+    // The owner command accepts no choices, so the guest must be fully
+    // described by the target: offline, with a worker inside the workspace
+    // and resources that resolve from defaults alone.
+    fn validate_owner(&self) -> anyhow::Result<()> {
+        let Some(profiles) = &self.owner_profiles else {
+            return Ok(());
+        };
+        ensure!(
+            !self.network_enabled,
+            "owner_profiles require network_enabled = false"
+        );
+        for (name, profile) in profiles {
+            ensure!(
+                Path::new(&profile.cwd).starts_with(&self.workdir),
+                "owner profile {name:?} cwd must be at or below modal.workdir"
+            );
+        }
+        let mut defaults = BTreeMap::new();
+        for (name, var) in &self.vars {
+            let Some(LaunchVarValue::String(value)) = &var.default else {
+                anyhow::bail!("owner_profiles require a default for resource variable {name:?}");
+            };
+            defaults.insert(name.clone(), value.clone());
+        }
+        self.selection(&defaults)
+            .context("owner_profiles require default resources that resolve")?;
+        Ok(())
     }
 
     #[cfg(test)]
