@@ -10,6 +10,28 @@ use std::path::{Component, Path, PathBuf};
 
 const MAX_PROFILE_BYTES: usize = 64;
 
+/// Where a profile's sessions run. The server profile and the client target each
+/// state it, and a session opens only when they agree, so a profile cannot start
+/// sending a caller's files to a hosted provider unnoticed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerBackend {
+    /// A container on the server's own host.
+    #[default]
+    Podman,
+    /// A sandbox at the hosted provider the server is configured for.
+    Modal,
+}
+
+impl PeerBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Podman => "podman",
+            Self::Modal => "modal",
+        }
+    }
+}
+
 /// `[targets.NAME]` with `kind = "peer"`. Every field is required except `ca_file`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +40,9 @@ pub struct PeerTarget {
     pub endpoint: String,
     /// The one server profile this destination opens sessions in.
     pub profile: String,
+    /// Where that profile must run its sessions. A server that answers otherwise is refused.
+    #[serde(default)]
+    pub backend: PeerBackend,
     /// Holds the bearer key. Read when a request is made, never stored in configuration.
     pub token_file: PathBuf,
     pub trust: TlsClientTrustMode,

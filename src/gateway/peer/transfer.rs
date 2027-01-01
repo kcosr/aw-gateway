@@ -2,6 +2,7 @@
 //! admitted operation owns the guest side and outlives the request, so a lost
 //! client can neither publish a partial upload nor leave the copier running.
 use super::super::copy::{GUEST, validate_relative};
+use super::backend::{Exit, Process};
 use super::web::{control, identifier, key};
 use super::{Admission, Error, Job, Outcome, Owner, Reply, Status};
 use anyhow::{Context, Result, bail, ensure};
@@ -17,8 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{io, path, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::{Child, ChildStdin},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot},
     time::timeout,
 };
@@ -162,15 +162,8 @@ impl Start {
         if !profile.allows(kind) {
             return Err(Error::Denied);
         }
-        let target = owner.cfg.effective_target(&profile.target)?;
-        let workspace = target
-            .workspace
-            .container_path
-            .as_deref()
-            .map(path::Path::new)
-            .or(target.container_home.as_deref())
-            .context("the target has no workspace path")?;
-        let argv = self.argv(workspace, &target.workspace.state_dir, upload)?;
+        let (workspace, state_dir) = super::policy::workspace(&owner.cfg, profile)?;
+        let argv = self.argv(&workspace, &state_dir, upload)?;
         let request = Admission {
             instance: self.instance,
             revision: self.revision,
@@ -178,21 +171,6 @@ impl Start {
         };
         let job = owner.admit(key, &request, kind)?;
         Ok((job, argv, request.operation_id))
-    }
-}
-
-/// The runtime client leads a private group. Its rootless helper can hold a
-/// pipe, so nothing in the group may outlive a transfer that did not settle.
-struct Client(Child);
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0.id() {
-            // SAFETY: the child has not been reaped, so its group is still ours.
-            unsafe {
-                libc::killpg(pid as i32, libc::SIGKILL);
-            }
-        }
     }
 }
 
@@ -217,10 +195,10 @@ pub(super) async fn upload(
         let (job, argv, id) = start.admit(&owner, &key, true)?;
         tokio::spawn(async move {
             let work = async {
-                let client = Client(job.guest.spawn(argv, None, true).await?);
+                let client = job.guest.spawn(&job.operation, argv, None, true).await?;
                 receive(client, input).await
             };
-            let result = guarded(&job.cancel, owner.settings.command_timeout, work).await;
+            let result = guarded(&job.cancel, job.timeout, work).await;
             drop(job);
             let _ = done.send(settle(owner, key, id, result).await);
         });
@@ -247,10 +225,10 @@ pub(super) async fn download(
         tokio::spawn(async move {
             let mut sent = 0;
             let work = async {
-                let client = Client(job.guest.spawn(argv, None, true).await?);
+                let client = job.guest.spawn(&job.operation, argv, None, true).await?;
                 send(client, &filters, &frames, &mut sent).await
             };
-            let result = guarded(&job.cancel, owner.settings.command_timeout, work).await;
+            let result = guarded(&job.cancel, job.timeout, work).await;
             drop(job);
             // Without a saved outcome, break the response instead of ending it.
             let last = match settle(owner, key, id, result).await {
@@ -310,13 +288,19 @@ async fn settle(
     .await
 }
 
-async fn receive(mut client: Client, input: impl AsyncRead + Unpin) -> Result<Outcome> {
-    let mut stdin = client.0.stdin.take().context("guest stdin missing")?;
-    let stdout = client.0.stdout.take().context("guest stdout missing")?;
-    let stderr = client.0.stderr.take().context("guest stderr missing")?;
+async fn receive(client: Process, input: impl AsyncRead + Unpin) -> Result<Outcome> {
+    let Process {
+        stdin,
+        stdout,
+        stderr,
+        mut exit,
+    } = client;
+    let mut stdin = stdin.context("guest stdin missing")?;
     let released = feed(input, &mut stdin).await;
+    // EOF lets an interrupted copier report a normal refusal. Cancelling
+    // the helper here would discard that result during command startup.
     drop(stdin);
-    let exit = finish(&mut client, stdout, stderr);
+    let exit = finish(&mut exit, stdout, stderr);
     let (code, ack, note) = if released {
         exit.await?
     } else {
@@ -348,7 +332,7 @@ async fn receive(mut client: Client, input: impl AsyncRead + Unpin) -> Result<Ou
 
 /// Hold back the latest chunk until HTTP framing proves that the client sent
 /// everything. Returns whether the guest received the complete request.
-async fn feed(mut input: impl AsyncRead + Unpin, stdin: &mut ChildStdin) -> bool {
+async fn feed(mut input: impl AsyncRead + Unpin, stdin: &mut (impl AsyncWrite + Unpin)) -> bool {
     let mut held = Vec::with_capacity(CHUNK);
     let mut next = Vec::with_capacity(CHUNK);
     loop {
@@ -367,25 +351,24 @@ async fn feed(mut input: impl AsyncRead + Unpin, stdin: &mut ChildStdin) -> bool
     }
 }
 
-async fn send(
-    mut client: Client,
-    filters: &[u8],
-    frames: &Frames,
-    sent: &mut u64,
-) -> Result<Outcome> {
-    let mut stdin = client.0.stdin.take().context("guest stdin missing")?;
-    let mut stdout = client.0.stdout.take().context("guest stdout missing")?;
-    let stderr = client.0.stderr.take().context("guest stderr missing")?;
+async fn send(client: Process, filters: &[u8], frames: &Frames, sent: &mut u64) -> Result<Outcome> {
+    let Process {
+        stdin,
+        mut stdout,
+        stderr,
+        mut exit,
+    } = client;
+    let mut stdin = stdin.context("guest stdin missing")?;
     // This only fails if the copier already exited. Its exit code says why.
     let _ = stdin.write_all(filters).await;
     let (code, ..) = if relay(&mut stdout, frames, sent).await? {
         // The copier takes the end of its input as cancellation.
-        let exit = finish(&mut client, stdout, stderr).await?;
+        let exit = finish(&mut exit, stdout, stderr).await?;
         drop(stdin);
         exit
     } else {
         drop(stdin);
-        timeout(STALL, finish(&mut client, stdout, stderr))
+        timeout(STALL, finish(&mut exit, stdout, stderr))
             .await
             .context("interrupted download did not settle")??
     };
@@ -431,16 +414,13 @@ fn frame(kind: u8, offset: u64, payload: &[u8]) -> Bytes {
 /// Take the exit code once both pipes have closed. The copier writes at most
 /// one line to stderr, so that can wait in the pipe.
 async fn finish(
-    client: &mut Client,
+    exit: &mut Exit,
     stdout: impl AsyncRead + Unpin,
     stderr: impl AsyncRead + Unpin,
 ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
     let output = drain(stdout).await?;
     let note = drain(stderr).await?;
-    let status = client.0.wait().await?;
-    let code = status.code().context("copy client was signalled")?;
-    // Podman reserves 125 for its own failures.
-    ensure!(code != 125, "ambiguous runtime exit");
+    let code = exit.wait().await?;
     Ok((code, output, note))
 }
 

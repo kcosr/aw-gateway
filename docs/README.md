@@ -12,7 +12,7 @@ from the checkout or package root unless a guide says otherwise.
 | Linux with Docker | Runtime exec, local SSH, managed SSH | [Docker](guides/docker.md) |
 | macOS with a Colima VM | Runtime exec or local SSH | [Colima](guides/colima.md) |
 | Apple silicon with macOS 26 or later | Runtime exec or local SSH | [Apple Container](guides/apple-container.md) |
-| Remote build VM | Host CLI, one disposable disk per session | [Modal](guides/modal.md) and [controller setup](../modal-helper/README.md) |
+| Remote build VM | Host CLI or [peer profile](guides/peer-builds.md#build-on-modal), one disposable disk per session | [Modal](guides/modal.md) and [controller setup](../modal-helper/README.md) |
 
 ## Work with a target
 
@@ -25,8 +25,8 @@ from the checkout or package root unless a guide says otherwise.
   and validated inputs.
 - [HTTP API](http-api.md) covers listener setup, permissions, requests,
   responses and WebSocket terminals for container targets.
-- [Self-hosted peer builds](guides/peer-builds.md) explains how to set up
-  the experimental session API, run a build remotely and recover its result.
+- [Peer builds](guides/peer-builds.md) covers the experimental session API
+  for Podman and Modal, including uploads, remote commands and downloads.
 
 ## Configure and operate Gateway
 

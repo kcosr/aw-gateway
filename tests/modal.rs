@@ -7,6 +7,9 @@ mod bundle;
 mod lifecycle;
 #[path = "modal/networking.rs"]
 mod networking;
+#[cfg(feature = "peer")]
+#[path = "modal/peer.rs"]
+mod peer;
 #[path = "modal/resource_recovery.rs"]
 mod resource_recovery;
 #[path = "modal/streams.rs"]

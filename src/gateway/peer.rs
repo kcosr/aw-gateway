@@ -1,5 +1,6 @@
 //! One supervisor owns a bounded set of ephemeral build sessions. Runtime I/O
 //! always happens outside the admission lock. A viewer never owns the job.
+mod backend;
 mod client;
 pub(super) use client::{client_admission, client_request, dispatch, is_remote, read_frame};
 mod net;
@@ -12,8 +13,12 @@ mod tests;
 mod transfer;
 mod web;
 
-use crate::{config::GatewayConfig, paths::UserContext};
+use crate::{
+    config::{GatewayConfig, PeerBackend},
+    paths::UserContext,
+};
 use anyhow::{Context, Result, ensure};
+use backend::{Guest, Pin, Process};
 use output::Output;
 use policy::Settings;
 use serde::{Deserialize, Serialize};
@@ -71,7 +76,7 @@ struct Record {
     profile: String,
     instance: String,
     target: String,
-    pin: podman::Pin,
+    pin: Pin,
     state: Phase,
     operations: Vec<Operation>,
     expires_at: u64,
@@ -96,7 +101,7 @@ impl Record {
             _ => "available",
         };
         json!({"session_id":self.session_id, "profile":self.profile, "instance":self.instance,
-            "state":self.state, "cleanup_pending":self.state==Phase::Closing, "reason":self.reason,
+            "backend":self.pin.backend(),"state":self.state, "cleanup_pending":self.state==Phase::Closing, "reason":self.reason,
             "revision":self.operations.len(), "operations":self.operations,
             "expires_at":self.expires_at, "deadline":deadline, "closed_at":self.closed_at,
             "artifacts":discarded,"output":discarded})
@@ -111,7 +116,7 @@ impl Record {
 
 struct Session {
     record: Record,
-    guest: Option<Arc<podman::Guest>>,
+    guest: Option<Guest>,
     output: Option<(String, Output)>,
     cancel: CancellationToken,
     // A launch, command or retirement task may still be draining after stop.
@@ -171,6 +176,8 @@ impl Session {
                 // Mark cancellation confirmed only after removing this guest.
                 if let Some(limit) = error.downcast_ref::<Limit>() {
                     self.close(limit.reason());
+                } else if backend::did_not_start(&error) {
+                    self.close("not_started");
                 } else if !self.cancel.is_cancelled() {
                     op.status = Status::Unknown;
                     self.close("operation_failed");
@@ -243,7 +250,30 @@ impl From<anyhow::Error> for Error {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Limits {
+    lifetime: Duration,
+    idle: Duration,
+    command: Duration,
+}
+
 impl Owner {
+    // Server limits are ceilings across all profiles. A provider can impose
+    // an earlier deadline on a single target.
+    fn limits(&self, target: &str) -> Limits {
+        let mut limits = Limits {
+            lifetime: self.settings.max_lifetime,
+            idle: self.settings.idle_timeout,
+            command: self.settings.command_timeout,
+        };
+        if let Some(m) = self.cfg.modal_targets().get(target) {
+            limits.lifetime = limits.lifetime.min(m.max_lifetime);
+            limits.idle = limits.idle.min(m.idle_timeout).min(limits.lifetime);
+            limits.command = limits.command.min(m.exec_timeout).min(limits.lifetime);
+        }
+        limits
+    }
+
     fn open(cfg: GatewayConfig, settings: Settings, root: &std::path::Path) -> Result<Arc<Self>> {
         settings.validate(&cfg)?;
         let (store, records) = Store::open(root)?;
@@ -270,7 +300,13 @@ impl Owner {
         }))
     }
 
-    fn create(self: &Arc<Self>, caller: &str, id: &str, profile: &str) -> Reply<Value> {
+    fn create(
+        self: &Arc<Self>,
+        caller: &str,
+        id: &str,
+        profile: &str,
+        backend: PeerBackend,
+    ) -> Reply<Value> {
         let caller_policy = self.settings.callers.get(caller).ok_or(Error::Denied)?;
         if !caller_policy.profiles.iter().any(|p| p == profile) {
             return Err(Error::Denied);
@@ -279,6 +315,7 @@ impl Owner {
             .settings
             .profiles
             .get(profile)
+            .filter(|p| p.backend == backend)
             .ok_or(Error::Denied)?
             .target
             .clone();
@@ -288,7 +325,7 @@ impl Owner {
             return Err(Error::Unavailable);
         }
         if let Some(s) = registry.sessions.get(&key) {
-            if s.record.profile != profile {
+            if s.record.profile != profile || s.record.pin.backend() != backend {
                 return Err(Error::Conflict);
             }
             return Ok(s.record.view());
@@ -306,16 +343,18 @@ impl Owner {
         if total >= self.settings.max_sessions || own >= caller_policy.max_sessions {
             return Err(Error::Capacity);
         }
+        let instance = crate::random::random_hex(16)?;
+        let pin = Pin::reserve(&self.cfg, backend, &target, &instance)?;
         let record = Record {
             caller: caller.into(),
             session_id: id.into(),
             profile: profile.into(),
-            instance: crate::random::random_hex(16)?,
+            instance: instance.clone(),
             target: target.clone(),
-            pin: Default::default(),
+            pin: pin.clone(),
             state: Phase::Starting,
             operations: Vec::new(),
-            expires_at: now().saturating_add(self.settings.max_lifetime.as_secs()),
+            expires_at: now().saturating_add(self.limits(&target).lifetime.as_secs()),
             idle_until: 0,
             closed_at: None,
             reason: None,
@@ -324,30 +363,31 @@ impl Owner {
             return Err(Error::Expired);
         }
         let view = record.view();
-        let instance = record.instance.clone();
         let mut session = Session::new(record);
+        let cancel = session.cancel.clone();
         session.working = true;
         registry.sessions.insert(key.clone(), session);
         let owner = Arc::clone(self);
         tokio::spawn(async move {
-            let result = podman::create(&owner.cfg, &target, &instance, |pin| {
-                let mut registry = owner.registry.lock().unwrap();
-                let Registry {
-                    store, sessions, ..
-                } = &mut *registry;
-                let s = sessions.get_mut(&key).unwrap();
-                s.record.pin = pin.clone();
-                s.persist(store)?;
-                ensure!(!s.cancel.is_cancelled(), "startup cancelled");
-                Ok(())
-            })
-            .await;
+            let result = pin
+                .create(&owner.cfg, &target, &instance, cancel, |pin| {
+                    let mut registry = owner.registry.lock().unwrap();
+                    let Registry {
+                        store, sessions, ..
+                    } = &mut *registry;
+                    let s = sessions.get_mut(&key).unwrap();
+                    s.record.pin = pin;
+                    s.persist(store)?;
+                    ensure!(!s.cancel.is_cancelled(), "startup cancelled");
+                    Ok(())
+                })
+                .await;
             owner.complete_start(&key, result);
         });
         Ok(view)
     }
 
-    fn complete_start(&self, key: &str, result: Result<podman::Guest>) {
+    fn complete_start(&self, key: &str, result: Result<Guest>) {
         let mut registry = self.registry.lock().unwrap();
         let Registry {
             store, sessions, ..
@@ -356,11 +396,11 @@ impl Owner {
         s.working = false;
         match result {
             Ok(guest) => {
-                s.guest = Some(Arc::new(guest));
+                s.guest = Some(guest);
                 if !s.cancel.is_cancelled() {
                     s.record.state = Phase::Ready;
                     s.record.idle_until =
-                        now().saturating_add(self.settings.idle_timeout.as_secs());
+                        now().saturating_add(self.limits(&s.record.target).idle.as_secs());
                 }
             }
             Err(error) => {
@@ -443,7 +483,8 @@ impl Owner {
         if r.operations.len() >= limit {
             return Err(Error::Capacity);
         }
-        let guest = Arc::clone(s.guest.as_ref().ok_or(Error::Unavailable)?);
+        let guest = s.guest.clone().ok_or(Error::Unavailable)?;
+        let timeout = self.limits(&r.target).command;
         r.state = Phase::Busy;
         r.operations.push(Operation {
             operation_id: request.operation_id.clone(),
@@ -468,6 +509,8 @@ impl Owner {
             None
         };
         Ok(Job {
+            operation: request.operation_id.clone(),
+            timeout,
             guest,
             output,
             cancel: s.cancel.clone(),
@@ -493,7 +536,7 @@ impl Owner {
         let job = self.admit(&key, &request, "command")?;
         let owner = Arc::clone(self);
         tokio::spawn(async move {
-            let result = job.run(argv, cwd, owner.settings.command_timeout).await;
+            let result = job.run(argv, cwd).await;
             drop(job);
             owner.complete(&key, result);
         });
@@ -508,7 +551,7 @@ impl Owner {
             store, sessions, ..
         } = &mut *registry;
         let s = sessions.get_mut(key).unwrap();
-        s.finish(store, self.settings.idle_timeout, result);
+        s.finish(store, self.limits(&s.record.target).idle, result);
     }
 
     fn sweep(self: &Arc<Self>, drain: bool) -> bool {
@@ -532,7 +575,11 @@ impl Owner {
             } else if s.record.state == Phase::Ready && now() >= s.record.idle_until {
                 s.close("idle");
             }
-            if s.record.state != Phase::Closing || s.working || s.retry_after > Instant::now() {
+            if s.record.state != Phase::Closing
+                || s.working
+                || s.retry_after > Instant::now()
+                || s.guest.as_mut().is_some_and(Guest::in_use)
+            {
                 return true;
             }
             s.working = true;
@@ -550,16 +597,17 @@ impl Owner {
                 drop(guest);
                 // Retire checks the engine, directory and creation pin. A policy
                 // change alone must never prevent cleaning up an old guest.
-                let result = podman::retire(&owner.cfg, &target, &instance, &pin, |pin| {
-                    let mut registry = owner.registry.lock().unwrap();
-                    let Registry {
-                        store, sessions, ..
-                    } = &mut *registry;
-                    let session = sessions.get_mut(&key).unwrap();
-                    session.record.pin = pin.clone();
-                    session.persist(store)
-                })
-                .await;
+                let result = pin
+                    .retire(&owner.cfg, &target, &instance, |pin| {
+                        let mut registry = owner.registry.lock().unwrap();
+                        let Registry {
+                            store, sessions, ..
+                        } = &mut *registry;
+                        let session = sessions.get_mut(&key).unwrap();
+                        session.record.pin = pin;
+                        session.persist(store)
+                    })
+                    .await;
                 let mut registry = owner.registry.lock().unwrap();
                 let Registry {
                     sessions, store, ..
@@ -609,7 +657,9 @@ struct Admission {
 }
 
 struct Job {
-    guest: Arc<podman::Guest>,
+    guest: Guest,
+    operation: String,
+    timeout: Duration,
     output: Option<Output>,
     cancel: CancellationToken,
 }
@@ -643,16 +693,14 @@ struct Outcome {
 }
 
 impl Job {
-    async fn run(
-        &self,
-        argv: Vec<String>,
-        cwd: Option<PathBuf>,
-        timeout: Duration,
-    ) -> Result<Outcome> {
+    async fn run(&self, argv: Vec<String>, cwd: Option<PathBuf>) -> Result<Outcome> {
         ensure!(!self.cancel.is_cancelled(), "cancelled before start");
-        let mut child = self.guest.spawn(argv, cwd, false).await?;
-        let mut stdout = child.stdout.take().context("guest stdout missing")?;
-        let mut stderr = child.stderr.take().context("guest stderr missing")?;
+        let Process {
+            mut stdout,
+            mut stderr,
+            mut exit,
+            ..
+        } = self.guest.spawn(&self.operation, argv, cwd, false).await?;
         let output = self.output.as_ref().context("no output monitor")?;
         let mut out = [0u8; 16384];
         let mut err = [0u8; 16384];
@@ -677,30 +725,15 @@ impl Job {
                 ensure!(total <= MAX_OUTPUT, Limit::Output);
                 output.push(error, if error { &err[..n] } else { &out[..n] });
             }
-            let code = child.wait().await?.code().context("launcher signalled")?;
-            // Podman reserves 125 for client/engine failure. A guest may
-            // return the same value, so fail closed on that ambiguity.
-            ensure!(code != 125, "ambiguous runtime exit");
+            let code = exit.wait().await?;
             Ok(Outcome { code, ack: None })
         };
-        let result = tokio::select! {
+        tokio::select! {
             biased;
             _=self.cancel.cancelled()=>Err(anyhow::anyhow!("cancelled")),
-            _=tokio::time::sleep(timeout)=>Err(Limit::Timeout.into()),
+            _=tokio::time::sleep(self.timeout)=>Err(Limit::Timeout.into()),
             result=wait=>result,
-        };
-        if result.is_err() {
-            // The runtime launcher leads a private group. Its rootless helper
-            // may still own a pipe and must not outlive cancellation.
-            if let Some(pid) = child.id() {
-                // SAFETY: the child has not yet been reaped.
-                unsafe {
-                    libc::killpg(pid as i32, libc::SIGKILL);
-                }
-                let _ = child.wait().await;
-            }
         }
-        result
     }
 }
 

@@ -87,7 +87,9 @@ impl Session<'_> {
                         break;
                     }
                 }
-                Err(e) if super::bridge::signal_exit(&e).is_some() => return Err(e),
+                Err(e) if super::bridge::signal_exit(&e).is_some() || self.cancelled() => {
+                    return Err(e);
+                }
                 _ => {}
             }
             if probes >= 8 {

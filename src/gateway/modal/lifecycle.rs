@@ -1,6 +1,6 @@
 use super::{
-    Action, Bridge, Delivery, Duration, Phase, Record, Result, Session, Stamp, State, Streams,
-    bridge, category, refused, stopping, store,
+    Action, Delivery, Duration, Phase, Record, Result, Session, Stamp, State, Streams, bridge,
+    category, refused, stopping, store,
 };
 use crate::gateway::ops::builder::{ResourceError, select_resources};
 use bridge::Event;
@@ -206,10 +206,21 @@ impl Session<'_> {
         Ok(())
     }
 
-    async fn provision(&self, record: &mut Record) -> Result<()> {
+    /// Why this failed startup cannot have created a sandbox, if that is certain.
+    pub(super) fn never_created(&self, error: &anyhow::Error) -> Option<&'static str> {
+        if rejected(error, "create") {
+            return Some("create_rejected");
+        }
+        // The helper cannot act on an authorization that was not sent in full.
+        // A service needs that settled, because it never resumes a startup.
+        (self.service.is_some() && bridge::stage(error) == Some("authorize"))
+            .then_some("not_started")
+    }
+
+    pub(super) async fn provision(&self, record: &mut Record) -> Result<()> {
         let generation = record.generation.clone();
         let resources = record.resources.clone();
-        let client = Bridge::new(self.controller, &generation, &self.operation_id);
+        let client = self.bridge(&generation);
         let mut allocated = None;
         let result = client
             .create(
@@ -245,8 +256,13 @@ impl Session<'_> {
                     );
                 }
             } else if record.phase == Phase::Checking {
-                let _ = self.metadata()?.discard(record);
-            } else if record.sandbox_id.is_none() && rejected(error, "create") {
+                // A service saved this generation. Its cleanup needs to find it.
+                if self.service.is_none() {
+                    let _ = self.metadata()?.discard(record);
+                }
+            } else if record.sandbox_id.is_none()
+                && let Some(reason) = self.never_created(error)
+            {
                 // Also honor a racing stop for this exact generation. No
                 // provider ID or confirmation can arrive after rejection.
                 let meta = self.metadata()?;
@@ -254,7 +270,7 @@ impl Session<'_> {
                     && current.generation == record.generation
                     && current.sandbox_id.is_none()
                 {
-                    meta.retire(&current, "create_rejected", Stamp::now()?.unix_ms)?;
+                    meta.retire(&current, reason, Stamp::now()?.unix_ms)?;
                 }
             }
         }
@@ -400,7 +416,7 @@ impl Session<'_> {
         })
     }
 
-    async fn command(
+    pub(super) async fn command(
         &self,
         record: &mut Record,
         job: bridge::Command<'_>,
@@ -409,7 +425,7 @@ impl Session<'_> {
     ) -> Result<i32> {
         let requested = self.target()?.exec_timeout;
         let generation = record.generation.clone();
-        let client = Bridge::new(self.controller, &generation, &self.operation_id);
+        let client = self.bridge(&generation);
         let result = client
             .exec(job, streams, |event| match event {
                 Event::Prepared => {

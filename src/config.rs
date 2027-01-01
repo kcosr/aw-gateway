@@ -40,7 +40,7 @@ pub use launch::{
 pub(crate) use modal::validate_modal_command;
 pub use modal::{GatewayTargets, ModalConfig, ModalTarget};
 #[cfg(feature = "peer")]
-pub use peer::{HttpTable, PeerTarget};
+pub use peer::{HttpTable, PeerBackend, PeerTarget};
 use resolver::{
     TemplateChainResolver, launch_template_dependencies, overlay_launch_template,
     overlay_target_template, target_template_dependencies,

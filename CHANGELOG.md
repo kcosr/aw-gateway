@@ -4,6 +4,12 @@
 
 ### Added
 
+- Send remote builds to an offline [Modal sandbox](docs/guides/peer-builds.md#build-on-modal)
+  using the experimental `peer` build. Set `backend = "modal"` on the
+  server profile and the client target. Both default to Podman. Only
+  the server needs Modal credentials. Hosted compute can incur charges.
+  ([#6](https://github.com/kcosr/aw-gateway/pull/6))
+
 - Build on another Gateway with the experimental [peer build](docs/guides/peer-builds.md).
   Enable the `peer` Cargo feature on both ends to transfer files, run
   commands on Linux Podman and collect results after disconnecting. The

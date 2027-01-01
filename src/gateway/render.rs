@@ -232,8 +232,10 @@ pub(super) fn render_targets(entries: Vec<TargetEntry>, json: bool) -> anyhow::R
                     ..
                 } => (&options.resources, &options.resource_vars),
                 #[cfg(feature = "peer")]
-                TargetBackend::Peer { endpoint, .. } => {
-                    println!("  {endpoint}");
+                TargetBackend::Peer {
+                    endpoint, backend, ..
+                } => {
+                    println!("  {endpoint} ({})", backend.as_str());
                     continue;
                 }
                 TargetBackend::Container { choices: None, .. } => continue,

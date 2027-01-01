@@ -197,6 +197,7 @@ pub(super) enum TargetBackend {
     #[cfg(feature = "peer")]
     Peer {
         kind: &'static str,
+        backend: crate::config::PeerBackend,
         profile: String,
         endpoint: String,
     },

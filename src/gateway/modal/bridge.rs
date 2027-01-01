@@ -19,6 +19,9 @@ use wire::{Reply, send};
 
 const QUERY: Duration = Duration::from_secs(30);
 const ACK_GRACE: Duration = Duration::from_secs(2);
+// Closing the channel cancels a create request that is already in flight. Its
+// outcome may then never become known, so wait longer for the sandbox ID.
+const CREATE_DRAIN: Duration = Duration::from_secs(5);
 const UPLOAD_DRAIN: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
@@ -77,6 +80,7 @@ pub(super) struct Bridge<'a> {
     controller: &'a ModalConfig,
     generation: &'a str,
     operation_id: &'a str,
+    service: Option<&'a CancellationToken>,
 }
 
 pub(super) struct Command<'a> {
@@ -87,7 +91,7 @@ pub(super) struct Command<'a> {
 }
 
 #[derive(Default)]
-pub(super) struct Streams {
+pub(in crate::gateway) struct Streams {
     pub stdin: Option<File>,
     pub stdout: Option<File>,
     pub stderr: Option<File>,
@@ -137,9 +141,16 @@ impl Outcome {
 
 struct Deadline {
     end: Instant,
-    signals: ForegroundSignalListener,
+    signals: Option<ForegroundSignalListener>,
     cancel: CancellationToken,
     sender_failed: Option<CancellationToken>,
+}
+
+async fn signal_exit_code(signals: &mut Option<ForegroundSignalListener>) -> i32 {
+    match signals {
+        Some(signals) => signals.recv().await.exit_code(),
+        None => std::future::pending().await,
+    }
 }
 
 impl Deadline {
@@ -155,7 +166,7 @@ impl Deadline {
         tokio::pin!(action);
         let mut signal_exit = tokio::select! {
             biased;
-            signal = self.signals.recv() => Some(signal.exit_code()),
+            code = signal_exit_code(&mut self.signals) => Some(code),
             _ = self.cancel.cancelled() => None,
             _ = sleep_until(self.end) => return Err(fail("timeout", stage)),
             result = &mut action => return result,
@@ -173,13 +184,15 @@ impl Deadline {
                     .is_some_and(CancellationToken::is_cancelled)
             {
                 UPLOAD_DRAIN
+            } else if stage == "create" && signal_exit.is_none() {
+                CREATE_DRAIN
             } else {
                 ACK_GRACE
             };
             let until = self.end.min(Instant::now() + grace);
             tokio::select! {
                 biased;
-                second = self.signals.recv() => signal_exit = Some(second.exit_code()),
+                code = signal_exit_code(&mut self.signals) => signal_exit = Some(code),
                 _ = sleep_until(until) => {}
                 result = action => if draining { return result; }
             }
@@ -200,7 +213,15 @@ impl<'a> Bridge<'a> {
             controller,
             generation,
             operation_id,
+            service: None,
         }
+    }
+
+    /// Calls from a service stop on its token. Process signals belong to the
+    /// service as a whole, so these calls never listen for them.
+    pub fn for_service(mut self, cancel: Option<&'a CancellationToken>) -> Self {
+        self.service = cancel;
+        self
     }
 
     pub async fn inspect(&self, sandbox_id: &str, process_id: Option<&str>) -> Result<State> {
@@ -308,14 +329,21 @@ impl<'a> Bridge<'a> {
         }
         let (cancel, sender_failed) = match &operation {
             Operation::Exec(_, streams) => (streams.cancel.clone(), streams.sender_failed.clone()),
-            _ => (CancellationToken::new(), None),
+            // Cleanup has to outlive the request whose cancellation caused it.
+            Operation::Recover | Operation::Terminate(_) => (CancellationToken::new(), None),
+            _ => (self.service.cloned().unwrap_or_default(), None),
+        };
+        let signals = match self.service {
+            Some(_) => None,
+            None => Some(
+                ForegroundSignalListener::new().map_err(|_| fail("unavailable", "preflight"))?,
+            ),
         };
         let mut deadline = Deadline {
             end: Instant::now() + budget,
             cancel,
             sender_failed,
-            signals: ForegroundSignalListener::new()
-                .map_err(|_| fail("unavailable", "preflight"))?,
+            signals,
         };
         // Reject oversized frames before helper startup, before durable intent.
         let request = self.request(&operation)?;

@@ -1,11 +1,16 @@
 //! Who may open which profile on the peer listener, and what a command may be.
-//! The Podman adapter checks the merged target. This module checks the listener's
-//! own settings, its callers and every launch a profile exports. Presented keys and
-//! configured digests never appear in errors or debug output.
+//! The Podman adapter checks a merged container target, and a hosted target is
+//! checked here. This module also checks the listener's own settings, its callers
+//! and every launch a profile exports. Presented keys and configured digests never
+//! appear in errors or debug output.
 use super::podman;
-use crate::config::{GatewayConfig, LaunchConfig, LaunchVarType, parse_duration};
+use crate::config::{
+    GatewayConfig, LaunchConfig, LaunchVarType, ModalTarget, PeerBackend, parse_duration,
+};
 use crate::gateway::execution::render_launch_command;
-use crate::gateway::ops::{CanonicalLaunchVarValue, LaunchPassthroughArgs, SuppliedLaunchVars};
+use crate::gateway::ops::{
+    CanonicalLaunchVarValue, LaunchPassthroughArgs, SuppliedLaunchVars, resolve_target_vars,
+};
 use crate::secret::constant_time_eq;
 use crate::template;
 use anyhow::{Context, bail, ensure};
@@ -83,6 +88,10 @@ impl std::fmt::Debug for Caller {
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub target: String,
+    /// Where the target runs. Podman unless the profile says otherwise, and a
+    /// client must name the same backend to open a session.
+    #[serde(default)]
+    pub backend: PeerBackend,
     #[serde(default)]
     pub launches: Vec<String>,
     /// Any of `upload`, `download` and `run`.
@@ -237,8 +246,11 @@ impl Settings {
 
 impl Profile {
     fn validate(&self, owner: &str, cfg: &GatewayConfig) -> anyhow::Result<()> {
-        podman::check(cfg, &self.target)
-            .with_context(|| format!("{owner} target {:?}", self.target))?;
+        match self.backend {
+            PeerBackend::Podman => podman::check(cfg, &self.target),
+            PeerBackend::Modal => hosted(cfg, &self.target).map(drop),
+        }
+        .with_context(|| format!("{owner} target {:?}", self.target))?;
         for capability in unique(owner, "capabilities", &self.capabilities)? {
             ensure!(
                 CAPABILITIES.contains(&capability),
@@ -250,14 +262,68 @@ impl Profile {
             "{owner} must export a launch or grant the run capability"
         );
         for name in unique(owner, "launches", &self.launches)? {
-            let launch = cfg
-                .effective_launch(name)
-                .with_context(|| format!("{owner} launch {name:?}"))?;
-            exported(&launch, &self.target)
+            offered(cfg, self, name)
                 .with_context(|| format!("{owner} cannot export launch {name:?}"))?;
         }
         Ok(())
     }
+}
+
+/// A Modal target a profile may export: without network access, and with every
+/// resource fixed by the target itself. A caller chooses none of them.
+fn hosted<'a>(cfg: &'a GatewayConfig, target: &str) -> anyhow::Result<&'a ModalTarget> {
+    let modal = cfg
+        .modal_targets()
+        .get(target)
+        .context("backend = \"modal\" needs a Modal target")?;
+    ensure!(
+        !modal.network_enabled,
+        "a hosted peer target must set network_enabled = false"
+    );
+    let fixed = resolve_target_vars(&modal.vars, &BTreeMap::new()).map_err(|variable| {
+        anyhow::anyhow!("resource variable {variable:?} needs a default: a caller cannot choose it")
+    })?;
+    modal
+        .selection(&fixed)
+        .context("the target's default resources do not resolve")?;
+    Ok(modal)
+}
+
+/// The guest directory a session's copies and raw commands stay within, and the
+/// name inside it that is reserved for Gateway state.
+pub(super) fn workspace(
+    cfg: &GatewayConfig,
+    profile: &Profile,
+) -> anyhow::Result<(PathBuf, String)> {
+    match profile.backend {
+        PeerBackend::Podman => {
+            let target = cfg.effective_target(&profile.target)?;
+            let root = target
+                .workspace
+                .container_path
+                .as_deref()
+                .map(PathBuf::from)
+                .or(target.container_home)
+                .context("the target has no workspace path")?;
+            Ok((root, target.workspace.state_dir))
+        }
+        PeerBackend::Modal => Ok((
+            PathBuf::from(&hosted(cfg, &profile.target)?.workdir),
+            ".aw-gateway".into(),
+        )),
+    }
+}
+
+/// A launch as it is now, when the profile may still export it.
+fn offered(cfg: &GatewayConfig, profile: &Profile, name: &str) -> anyhow::Result<LaunchConfig> {
+    let launch = cfg.effective_launch(name)?;
+    exported(&launch, &profile.target)?;
+    // A hosted guest has no other place a build may run in.
+    if profile.backend == PeerBackend::Modal {
+        let cwd = launch.cwd.as_deref().context("a fixed cwd is required")?;
+        check_cwd(Path::new(cwd), &workspace(cfg, profile)?.0)?;
+    }
+    Ok(launch)
 }
 
 fn literal(text: &str) -> bool {
@@ -420,8 +486,7 @@ pub(super) fn command(
                 profile.launches.contains(&name),
                 "launch {name:?} is not offered by this profile"
             );
-            let launch = cfg.effective_launch(&name)?;
-            exported(&launch, &profile.target)?;
+            let launch = offered(cfg, profile, &name)?;
             let mut supplied = SuppliedLaunchVars::default();
             for (key, value) in vars {
                 let value = match value {
@@ -458,16 +523,7 @@ pub(super) fn command(
                 "argv must not contain NUL"
             );
             if let Some(cwd) = &cwd {
-                let target = cfg.effective_target(&profile.target)?;
-                let workspace = target
-                    .workspace
-                    .container_path
-                    .as_deref()
-                    .map(Path::new)
-                    .or(target.container_home.as_deref());
-                let workspace =
-                    workspace.context("the target has no workspace path to keep cwd within")?;
-                check_cwd(cwd, workspace)?;
+                check_cwd(cwd, &workspace(cfg, profile)?.0)?;
             }
             Ok((argv, cwd))
         }
@@ -824,6 +880,120 @@ capabilities = ["upload", "download"]
             let error = format!("{:#}", policy.validate(&cfg).unwrap_err());
             assert!(error.contains(expected), "{expected}: {error}");
         }
+    }
+
+    const HOSTED: &str = r#"[modal]
+config_file = "/var/lib/aw-builder/private/modal.toml"
+profile = "builder"
+environment = "development"
+app = "builds"
+app_id = "ap-Example"
+[targets.cloud]
+kind = "modal"
+mode = "ephemeral"
+image = "im-Example"
+network_enabled = false
+max_lifetime = "4h"
+[targets.cloud.modal]
+workdir = "/work"
+idle_timeout = "30m"
+exec_timeout = "1h"
+max_sandboxes = 2
+[targets.cloud.vars.cpu]
+type = "enum"
+values = ["2", "4"]
+default = "4"
+[targets.cloud.resources]
+cpu = "{var.cpu}"
+cpu_limit = 16
+memory_mib = 8192
+memory_limit_mib = 32768
+[launches.compile]
+target = "cloud"
+cwd = "/work/src"
+command = ["/usr/bin/make", "{var.goal}"]
+vars.goal = { type = "enum", values = ["all", "test"], default = "all" }
+"#;
+
+    #[test]
+    fn a_hosted_profile_needs_an_offline_modal_target_with_fixed_resources_and_launches_in_its_workdir()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let local = settings(&sample(""));
+        let hosted = sample("")
+            .replace(
+                "target = \"build\"\nlaunches = [\"check\"]",
+                "target = \"cloud\"\nbackend = \"modal\"\nlaunches = [\"compile\"]",
+            )
+            .replace("\"download\"]", "\"download\", \"run\"]");
+        let policy = settings(&hosted);
+        let cfg = gateway(dir.path(), HOSTED);
+        policy.validate(&cfg).unwrap();
+        let profile = &policy.profiles["checks"];
+        assert_eq!(
+            [profile.backend, local.profiles["checks"].backend],
+            [PeerBackend::Modal, PeerBackend::Podman]
+        );
+        let state = ".aw-gateway".to_owned();
+        assert_eq!(
+            workspace(&cfg, profile).unwrap(),
+            (PathBuf::from("/work"), state.clone())
+        );
+        assert_eq!(
+            workspace(&cfg, &local.profiles["checks"]).unwrap(),
+            (PathBuf::from("/work"), state)
+        );
+        let run = |text: &str| command(&cfg, profile, parse(text).unwrap());
+        assert_eq!(
+            run(r#"{"launch":{"name":"compile","vars":{"goal":"test"}}}"#).unwrap(),
+            (
+                vec!["/usr/bin/make".to_owned(), "test".to_owned()],
+                Some(PathBuf::from("/work/src"))
+            )
+        );
+        assert!(run(r#"{"argv":["make"],"cwd":"/work/out"}"#).is_ok());
+        assert!(run(r#"{"argv":["make"],"cwd":"/srv"}"#).is_err());
+
+        for (change, expected) in [
+            (
+                HOSTED.replace("network_enabled = false", "network_enabled = true"),
+                "must set network_enabled = false",
+            ),
+            (
+                HOSTED.replace("default = \"4\"\n", "required = true\n"),
+                "resource variable \"cpu\" needs a default",
+            ),
+            (
+                HOSTED.replace("cwd = \"/work/src\"", "cwd = \"/srv/src\""),
+                "cwd must be inside the session workspace",
+            ),
+            (
+                HOSTED.replace(
+                    "cwd = \"/work/src\"",
+                    "cwd = \"/work/src\"\nenv = { A = \"b\" }",
+                ),
+                "launch environment is not allowed",
+            ),
+        ] {
+            let cfg = gateway(dir.path(), &change);
+            let error = format!("{:#}", policy.validate(&cfg).unwrap_err());
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+        // The backend is stated, never inferred from the kind of target.
+        for (text, expected) in [
+            (
+                hosted.replace("backend = \"modal\"\n", ""),
+                "target \"cloud\"",
+            ),
+            (
+                hosted.replace("target = \"cloud\"", "target = \"build\""),
+                "needs a Modal target",
+            ),
+        ] {
+            let error = format!("{:#}", settings(&text).validate(&cfg).unwrap_err());
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+        assert!(toml::from_str::<Settings>(&hosted.replace("\"modal\"", "\"docker\"")).is_err());
     }
 
     fn parse(text: &str) -> Result<Command, serde_json::Error> {
