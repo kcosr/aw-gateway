@@ -1,14 +1,11 @@
 use super::super::model::GatewayStatus;
 use super::super::ops::{ExecutionOutcome, OperationError};
-use super::auth::ActionAuthorizationError;
 use super::output_projection::{OutputFormat, OutputFormats};
 use super::response::success_data;
 use super::*;
-use crate::config::{HttpAuthConfig, HttpAuthType, HttpConfig};
 use crate::paths::UserContext;
 use axum::body::Body;
 use axum::body::to_bytes;
-use axum::http::header::AUTHORIZATION;
 use axum::http::{Request, StatusCode};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::BTreeMap;
@@ -214,11 +211,6 @@ fn http_operation_config(dir: &tempfile::TempDir, fake_runtime: &std::path::Path
                 r#"
 schema_version = "1"
 
-[http]
-enabled = true
-listen = "127.0.0.1:0"
-enabled_actions = ["status", "targets", "launches", "run", "launch-show", "launch", "up", "stop", "remove"]
-
 [runtime]
 type = "podman"
 program = "{program}"
@@ -278,12 +270,19 @@ command = ["step-command", "{{var.repo}}", "{{var.count}}", "{{var.ratio}}"]
 
 fn app_for_config(config: PathBuf) -> Router {
     let cfg = GatewayConfig::load(&config).unwrap();
-    router(AppState {
-        config: Arc::new(cfg),
-        pty_leases: Arc::new(PtyLeaseManager::default()),
-        pty_shutdown: PtyShutdown::default(),
-        wait_shutdown: WaitShutdown::default(),
-    })
+    router(test_state(cfg, crate::action::HTTP_ACTION_NAMES))
+}
+
+// The action tests use the same authenticated extension as the HTTP middleware.
+// Full listener tests cover caller authentication and workspace selection.
+fn router(state: AppState) -> Router {
+    let shared = state.workspaces.clone();
+    Router::new().nest(
+        "/api/v2",
+        workspace_actions()
+            .layer(Extension(state))
+            .merge(shared.terminals()),
+    )
 }
 
 async fn request_json(
@@ -349,8 +348,8 @@ async fn modal_http_discovery_exposes_only_container_targets_and_launches() {
     let dir = tempfile::tempdir().unwrap();
     let (app, invoked) = http_with_builder(&dir, true);
     for (endpoint, field, expected) in [
-        ("/api/v1/targets", "target", "default"),
-        ("/api/v1/launches", "name", "echo"),
+        ("/api/v2/workspaces/targets", "target", "default"),
+        ("/api/v2/workspaces/launches", "name", "echo"),
     ] {
         let (status, body) = get_json(app.clone(), endpoint).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -361,7 +360,7 @@ async fn modal_http_discovery_exposes_only_container_targets_and_launches() {
             "{body}"
         );
         assert!(!body.to_string().contains("private_var"), "{body}");
-        if endpoint == "/api/v1/targets" {
+        if endpoint == "/api/v2/workspaces/targets" {
             for row in entries {
                 for key in ["kind", "vars", "resource_vars", "resources"] {
                     assert!(row.get(key).is_none(), "{row}");
@@ -369,13 +368,17 @@ async fn modal_http_discovery_exposes_only_container_targets_and_launches() {
             }
         }
     }
-    let (status, body) = get_json(app.clone(), "/api/v1/launches/compile").await;
+    let (status, body) = get_json(app.clone(), "/api/v2/workspaces/launches/compile").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(body["error"], "not_found");
     assert!(!invoked.exists());
 
     let (app, invoked) = http_with_builder(&dir, false);
-    for endpoint in ["/api/v1/targets", "/api/v1/launches", "/api/v1/status/all"] {
+    for endpoint in [
+        "/api/v2/workspaces/targets",
+        "/api/v2/workspaces/launches",
+        "/api/v2/workspaces/status/all",
+    ] {
         let (status, body) = get_json(app.clone(), endpoint).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"], serde_json::json!([]));
@@ -415,7 +418,7 @@ async fn modal_http_status_all_hides_names_reassigned_from_old_containers() {
     };
     let rows = serde_json::json!([container("default"), container("builder")]);
     write_fake_runtime(&engine, &format!("#!/bin/sh\ncat <<'JSON'\n{rows}\nJSON\n"));
-    let (status, body) = get_json(app_for_config(config), "/api/v1/status/all").await;
+    let (status, body) = get_json(app_for_config(config), "/api/v2/workspaces/status/all").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let entries = body["data"].as_array().unwrap();
     assert_eq!(entries.len(), 1, "{body}");
@@ -434,9 +437,10 @@ async fn modal_http_up_rejects_variable_fields_before_dispatch() {
                 "target": target,
                 (field): {"cpu": "private-value"},
             });
-            let (status, body) = post_json(app.clone(), "/api/v1/up", &request.to_string()).await;
+            let (status, body) =
+                post_json(app.clone(), "/api/v2/workspaces/up", &request.to_string()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-            assert_eq!(body["error"]["code"], "invalid_request");
+            assert_eq!(body["error"], "invalid_request");
             assert!(!body.to_string().contains("private-value"));
         }
     }
@@ -448,11 +452,18 @@ async fn modal_http_up_rejects_variable_fields_before_dispatch() {
 async fn modal_http_rejects_lifecycle_execution_and_pty_before_side_effects() {
     let dir = tempfile::tempdir().unwrap();
     let (app, invoked) = http_with_builder(&dir, true);
-    let (status, body) =
-        get_json(app.clone(), "/api/v1/status?target=builder&session_id=test").await;
+    let (status, body) = get_json(
+        app.clone(),
+        "/api/v2/workspaces/status?target=builder&session_id=test",
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"]["code"], "disabled_action");
-    for uri in ["/api/v1/up", "/api/v1/stop", "/api/v1/remove"] {
+    assert_eq!(body["error"], "disabled_action");
+    for uri in [
+        "/api/v2/workspaces/up",
+        "/api/v2/workspaces/stop",
+        "/api/v2/workspaces/remove",
+    ] {
         let (status, body) = post_json(
             app.clone(),
             uri,
@@ -460,7 +471,7 @@ async fn modal_http_rejects_lifecycle_execution_and_pty_before_side_effects() {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["error"]["code"], "disabled_action");
+        assert_eq!(body["error"], "disabled_action");
     }
     for mode in ["wait", "detach", "pty"] {
         let mut request = serde_json::json!({"mode":mode, "session_id":"test"});
@@ -469,18 +480,19 @@ async fn modal_http_rejects_lifecycle_execution_and_pty_before_side_effects() {
         }
         let (status, body) = post_json(
             app.clone(),
-            "/api/v1/launches/compile/run",
+            "/api/v2/workspaces/launches/compile/run",
             &request.to_string(),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{mode} {body}");
-        assert_eq!(body["error"]["code"], "not_found");
+        assert_eq!(body["error"], "not_found");
         assert!(!body.to_string().contains("private_var"), "{body}");
         request["command"] = serde_json::json!(["true"]);
         request["target"] = "builder".into();
-        let (status, body) = post_json(app.clone(), "/api/v1/run", &request.to_string()).await;
+        let (status, body) =
+            post_json(app.clone(), "/api/v2/workspaces/run", &request.to_string()).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{mode} {body}");
-        assert_eq!(body["error"]["code"], "disabled_action");
+        assert_eq!(body["error"], "disabled_action");
     }
     assert!(!invoked.exists());
     assert!(!dir.path().join("workspace").exists());
@@ -490,7 +502,7 @@ async fn serve_live_app(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        super::super::peer::serve_test_listener(listener, app).await;
     });
     (format!("ws://{addr}"), handle)
 }
@@ -499,7 +511,7 @@ async fn serve_live_http_app(app: Router) -> (std::net::SocketAddr, tokio::task:
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        super::super::peer::serve_test_listener(listener, app).await;
     });
     (addr, handle)
 }
@@ -634,14 +646,11 @@ async fn wait_for_process_exit(pid: libc::pid_t, marker: &std::path::Path) {
     panic!("process {pid} remained alive after websocket close");
 }
 
-fn test_state(http: HttpConfig) -> AppState {
-    let mut cfg: GatewayConfig = toml::from_str(crate::gateway::DEFAULT_GATEWAY_CONFIG).unwrap();
-    cfg.http = http;
+fn test_state(cfg: GatewayConfig, actions: &[&str]) -> AppState {
     AppState {
         config: Arc::new(cfg),
-        pty_leases: Arc::new(PtyLeaseManager::default()),
-        pty_shutdown: PtyShutdown::default(),
-        wait_shutdown: WaitShutdown::default(),
+        actions: actions.iter().map(|a| a.to_string()).collect(),
+        workspaces: Workspaces::default(),
     }
 }
 
@@ -654,52 +663,6 @@ async fn real_tcp_handler_future_drops_on_fin_disconnect() {
 #[tokio::test]
 async fn real_tcp_handler_future_drops_on_rst_disconnect() {
     assert_probe_drop_after_disconnect(true).await;
-}
-
-#[tokio::test]
-async fn bearer_auth_allows_matching_token_and_rejects_missing_or_wrong_header() {
-    let state = test_state(HttpConfig {
-        enabled: true,
-        listen: "127.0.0.1:0".into(),
-        enabled_actions: vec!["status".into()],
-        auth: HttpAuthConfig {
-            auth_type: HttpAuthType::Bearer,
-            token: Some("secret-token".into()),
-        },
-    });
-
-    let mut headers = HeaderMap::new();
-    headers.insert(AUTHORIZATION, "Bearer secret-token".parse().unwrap());
-    authorize(&state, &headers).await.unwrap();
-
-    let missing = authorize(&state, &HeaderMap::new()).await.unwrap_err();
-    assert_eq!(missing.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(missing.code, ErrorCode::Unauthorized);
-
-    let mut wrong_scheme = HeaderMap::new();
-    wrong_scheme.insert(AUTHORIZATION, "Basic secret-token".parse().unwrap());
-    assert_eq!(
-        authorize(&state, &wrong_scheme).await.unwrap_err().code,
-        ErrorCode::Unauthorized
-    );
-
-    let mut wrong_token = HeaderMap::new();
-    wrong_token.insert(AUTHORIZATION, "Bearer other".parse().unwrap());
-    assert_eq!(
-        authorize(&state, &wrong_token).await.unwrap_err().code,
-        ErrorCode::Unauthorized
-    );
-}
-
-#[tokio::test]
-async fn none_auth_allows_missing_authorization() {
-    let state = test_state(HttpConfig {
-        enabled: true,
-        listen: "127.0.0.1:0".into(),
-        enabled_actions: vec!["status".into()],
-        auth: HttpAuthConfig::default(),
-    });
-    authorize(&state, &HeaderMap::new()).await.unwrap();
 }
 
 #[test]
@@ -948,14 +911,14 @@ async fn operation_errors_map_launch_validation_to_invalid_launch_var() {
     ));
     let (status, body) = response_json(response).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_launch_var");
+    assert_eq!(body["error"], "invalid_launch_var");
 
     let response = operation_error_response(OperationError::invalid_launch_variable(
         "unknown launch variable \"repo\"",
     ));
     let (status, body) = response_json(response).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_launch_var");
+    assert_eq!(body["error"], "invalid_launch_var");
 }
 
 #[tokio::test]
@@ -1030,8 +993,8 @@ async fn operation_errors_map_all_typed_variants_to_http_codes() {
         let (status, body) = response_json(response).await;
         assert_eq!(status, expected_status);
         assert_eq!(body["ok"], false);
-        assert_eq!(body["error"]["code"], expected_code);
-        assert_eq!(body["error"]["message"], expected_message);
+        assert_eq!(body["error"], expected_code);
+        assert_eq!(body["message"], expected_message);
     }
 }
 
@@ -1042,97 +1005,40 @@ async fn operation_error_mapping_distinguishes_launch_var_from_unknown_launch() 
     ));
     let (status, body) = response_json(response).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_launch_var");
+    assert_eq!(body["error"], "invalid_launch_var");
 
     let response =
         operation_error_response(OperationError::unknown_launch("unknown launch \"repo\""));
     let (status, body) = response_json(response).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(body["error"], "not_found");
 }
 
-#[tokio::test]
-async fn route_auth_and_disabled_action_return_json_errors() {
-    let state = test_state(HttpConfig {
-        enabled: true,
-        listen: "127.0.0.1:0".into(),
-        enabled_actions: vec!["targets".into()],
-        auth: HttpAuthConfig::default(),
-    });
-
-    let response = authorize_action(&state, &HeaderMap::new(), "status")
-        .await
-        .unwrap_err();
-    let ActionAuthorizationError::Operation(OperationError::DisabledAction { message }) = response
-    else {
-        panic!("expected disabled-action operation error");
-    };
-    assert_eq!(message, "http action \"status\" is disabled");
-
-    let response = not_found(
-        State(state),
-        HeaderMap::new(),
-        "/api/v1/missing".parse().unwrap(),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn launch_show_and_run_use_separate_http_actions() {
-    let state = test_state(HttpConfig {
-        enabled: true,
-        listen: "127.0.0.1:0".into(),
-        enabled_actions: vec!["launch-show".into()],
-        auth: HttpAuthConfig::default(),
-    });
-
-    authorize_action(&state, &HeaderMap::new(), "launch-show")
-        .await
-        .unwrap();
-    let response = authorize_action(&state, &HeaderMap::new(), "launch")
-        .await
-        .unwrap_err();
-    let ActionAuthorizationError::Operation(OperationError::DisabledAction { message }) = response
-    else {
-        panic!("expected disabled-action operation error");
-    };
-    assert_eq!(message, "http action \"launch\" is disabled");
-
-    let state = test_state(HttpConfig {
-        enabled: true,
-        listen: "127.0.0.1:0".into(),
-        enabled_actions: vec!["launch".into()],
-        auth: HttpAuthConfig::default(),
-    });
-
-    authorize_action(&state, &HeaderMap::new(), "launch")
-        .await
-        .unwrap();
-    let response = authorize_action(&state, &HeaderMap::new(), "launch-show")
-        .await
-        .unwrap_err();
-    let ActionAuthorizationError::Operation(OperationError::DisabledAction { message }) = response
-    else {
-        panic!("expected disabled-action operation error");
-    };
-    assert_eq!(message, "http action \"launch-show\" is disabled");
+#[test]
+fn launch_show_and_run_use_separate_http_actions() {
+    for (enabled, disabled) in [("launch", "launch-show"), ("launch-show", "launch")] {
+        let cfg = toml::from_str(crate::gateway::DEFAULT_GATEWAY_CONFIG).unwrap();
+        let state = test_state(cfg, &[enabled]);
+        state.allow(enabled).unwrap();
+        let err = state.allow(disabled).unwrap_err();
+        assert!(matches!(err, OperationError::DisabledAction { .. }));
+        assert_eq!(
+            err.to_string(),
+            format!("http action {disabled:?} is disabled")
+        );
+    }
 }
 
 #[tokio::test]
 async fn router_exposes_declared_routes_without_aliases() {
-    let app = router(test_state(HttpConfig {
-        enabled: true,
-        listen: "127.0.0.1:0".into(),
-        enabled_actions: vec!["targets".into()],
-        auth: HttpAuthConfig::default(),
-    }));
+    let cfg = toml::from_str(crate::gateway::DEFAULT_GATEWAY_CONFIG).unwrap();
+    let app = router(test_state(cfg, &["targets"]));
 
     let response = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/status")
+                .uri("/api/v2/workspaces/status")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1145,7 +1051,7 @@ async fn router_exposes_declared_routes_without_aliases() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/v1/remove")
+                .uri("/api/v2/workspaces/remove")
                 .header("content-type", "application/json")
                 .body(Body::from("{}"))
                 .unwrap(),
@@ -1157,7 +1063,7 @@ async fn router_exposes_declared_routes_without_aliases() {
     let response = app
         .oneshot(
             Request::builder()
-                .uri("/api/v1/statuses")
+                .uri("/api/v2/workspaces/statuses")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1176,7 +1082,7 @@ async fn run_wait_and_detach_routes_use_shared_operations() {
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["run-wait"],"mode":"wait","output":["stdout"]}"#,
     )
     .await;
@@ -1189,7 +1095,7 @@ async fn run_wait_and_detach_routes_use_shared_operations() {
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["run-detach"],"mode":"detach"}"#,
     )
     .await;
@@ -1201,21 +1107,21 @@ async fn run_wait_and_detach_routes_use_shared_operations() {
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["run-detach"],"mode":"detach","output":["stdout"]}"#,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_output");
+    assert_eq!(body["error"], "invalid_output");
 
     let (status, body) = post_json(
         app,
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["run-wait"],"output_format":{"stdout":5}}"#,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_request");
+    assert_eq!(body["error"], "invalid_request");
 }
 
 #[tokio::test]
@@ -1237,7 +1143,7 @@ async fn run_wait_disconnect_cancels_operation_and_runs_cleanup() {
     let body = r#"{"command":["long-running"],"mode":"wait"}"#;
     write!(
         stream,
-        "POST /api/v1/run HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /api/v2/workspaces/run HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         body.len(),
         body,
     )
@@ -1263,16 +1169,21 @@ async fn run_wait_completion_preserves_status_codes_after_spawn() {
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["run-wait"],"mode":"wait","output":["stdout"]}"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["exit_code"], 23);
 
-    let (status, body) = post_json(app, "/api/v1/launches/missing/run", r#"{"mode":"wait"}"#).await;
+    let (status, body) = post_json(
+        app,
+        "/api/v2/workspaces/launches/missing/run",
+        r#"{"mode":"wait"}"#,
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(body["error"], "not_found");
 }
 
 #[tokio::test]
@@ -1306,7 +1217,7 @@ async fn run_wait_can_project_stdout_as_json() {
 
     let (status, body) = post_json(
         app,
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["json-output"],"mode":"wait","output":["stdout"],"output_format":{"stdout":"json"}}"#,
     )
     .await;
@@ -1332,7 +1243,7 @@ async fn run_wait_json_projection_failure_preserves_raw_output() {
 
     let (status, body) = post_json(
         app,
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["invalid-json-output"],"mode":"wait","output":["stdout","stderr"],"output_format":{"stdout":"json"}}"#,
     )
     .await;
@@ -1356,13 +1267,19 @@ async fn stop_and_remove_routes_use_shared_operations() {
     write_fake_runtime(&fake_runtime, &fake_running_runtime_script(&log));
     let app = app_for_config(http_operation_config(&dir, &fake_runtime));
 
-    let (status, body) = post_json(app.clone(), "/api/v1/stop", r#"{"target":"default"}"#).await;
+    let (status, body) = post_json(
+        app.clone(),
+        "/api/v2/workspaces/stop",
+        r#"{"target":"default"}"#,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["ok"], true);
     assert_eq!(body["data"]["container"], "ubuntu-dev");
     assert_eq!(body["data"]["stopped"], true);
 
-    let (status, body) = post_json(app, "/api/v1/remove", r#"{"target":"default"}"#).await;
+    let (status, body) =
+        post_json(app, "/api/v2/workspaces/remove", r#"{"target":"default"}"#).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["ok"], true);
     assert_eq!(body["data"]["container"], "ubuntu-dev");
@@ -1383,7 +1300,7 @@ async fn launch_wait_and_detach_routes_use_shared_operations() {
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/launches/echo/run",
+        "/api/v2/workspaces/launches/echo/run",
         r#"{"mode":"wait","output":["stderr"]}"#,
     )
     .await;
@@ -1394,7 +1311,12 @@ async fn launch_wait_and_detach_routes_use_shared_operations() {
     assert!(body.get("stdout").is_none());
     assert_eq!(body["stderr"], "captured stderr\n");
 
-    let (status, body) = post_json(app, "/api/v1/launches/echo/run", r#"{"mode":"detach"}"#).await;
+    let (status, body) = post_json(
+        app,
+        "/api/v2/workspaces/launches/echo/run",
+        r#"{"mode":"detach"}"#,
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(body["ok"], true);
     assert_eq!(body["mode"], "detach");
@@ -1412,7 +1334,7 @@ async fn run_pty_creates_attach_lease_without_running_final_exec() {
 
     let (status, body) = post_json(
         app,
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["bash","-lc","exec bash"],"mode":"pty","terminal":{"cols":120,"rows":34,"cell_width_px":9,"cell_height_px":18}}"#,
     )
     .await;
@@ -1424,7 +1346,10 @@ async fn run_pty_creates_attach_lease_without_running_final_exec() {
     assert!(body["attach_token"].as_str().unwrap().starts_with("awpt_"));
     assert_eq!(
         body["attach_url"].as_str().unwrap(),
-        format!("/api/v1/pty/{}", body["pty_id"].as_str().unwrap())
+        format!(
+            "/api/v2/workspaces/pty/{}",
+            body["pty_id"].as_str().unwrap()
+        )
     );
     assert!(
         !log.exists(),
@@ -1444,7 +1369,7 @@ async fn run_pty_uses_server_config_snapshot() {
 
     let (status, body) = post_json(
         app,
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["bash"],"mode":"pty","terminal":{"cols":80,"rows":24}}"#,
     )
     .await;
@@ -1462,7 +1387,7 @@ async fn launch_pty_creates_attach_lease() {
 
     let (status, body) = post_json(
         app,
-        "/api/v1/launches/echo/run",
+        "/api/v2/workspaces/launches/echo/run",
         r#"{"mode":"pty","terminal":{"cols":100,"rows":30}}"#,
     )
     .await;
@@ -1488,10 +1413,6 @@ async fn launch_detail_reports_ephemeral_target_mode_without_container() {
             r#"
 schema_version = "1"
 
-[http]
-enabled = true
-listen = "127.0.0.1:0"
-enabled_actions = ["launches", "launch-show"]
 
 [runtime]
 type = "podman"
@@ -1516,7 +1437,7 @@ command = ["launch-command"]
     .unwrap();
     let app = app_for_config(config);
 
-    let (status, body) = get_json(app, "/api/v1/launches/ephemeral").await;
+    let (status, body) = get_json(app, "/api/v2/workspaces/launches/ephemeral").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["target_mode"], "ephemeral");
     assert!(body["data"].get("target_container").is_none());
@@ -1532,25 +1453,30 @@ async fn pty_mode_rejects_output_options_and_requires_terminal() {
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["x"],"mode":"pty","output":["stdout"],"terminal":{"cols":80,"rows":24}}"#,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_output");
+    assert_eq!(body["error"], "invalid_output");
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["x"],"mode":"pty","output_format":{"stdout":"json"},"terminal":{"cols":80,"rows":24}}"#,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_output");
+    assert_eq!(body["error"], "invalid_output");
 
-    let (status, body) = post_json(app, "/api/v1/run", r#"{"command":["x"],"mode":"pty"}"#).await;
+    let (status, body) = post_json(
+        app,
+        "/api/v2/workspaces/run",
+        r#"{"command":["x"],"mode":"pty"}"#,
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_request");
+    assert_eq!(body["error"], "invalid_request");
 }
 
 #[tokio::test]
@@ -1563,7 +1489,7 @@ async fn websocket_attach_authenticates_starts_pty_and_streams_output() {
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["printf","hello"],"mode":"pty","terminal":{"cols":80,"rows":24}}"#,
     )
     .await;
@@ -1572,9 +1498,10 @@ async fn websocket_attach_authenticates_starts_pty_and_streams_output() {
     let attach_token = body["attach_token"].as_str().unwrap().to_string();
 
     let (base, server) = serve_live_app(app).await;
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}/api/v1/pty/{pty_id}"))
-        .await
-        .unwrap();
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("{base}/api/v2/workspaces/pty/{pty_id}"))
+            .await
+            .unwrap();
     ws.send(WsMessage::Text(
         serde_json::json!({"type":"auth","token":attach_token})
             .to_string()
@@ -1632,7 +1559,7 @@ async fn websocket_close_control_terminates_running_pty_exec() {
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["bash"],"mode":"pty","terminal":{"cols":80,"rows":24}}"#,
     )
     .await;
@@ -1641,9 +1568,10 @@ async fn websocket_close_control_terminates_running_pty_exec() {
     let attach_token = body["attach_token"].as_str().unwrap().to_string();
 
     let (base, server) = serve_live_app(app).await;
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}/api/v1/pty/{pty_id}"))
-        .await
-        .unwrap();
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("{base}/api/v2/workspaces/pty/{pty_id}"))
+            .await
+            .unwrap();
     ws.send(WsMessage::Text(
         serde_json::json!({"type":"auth","token":attach_token})
             .to_string()
@@ -1685,7 +1613,7 @@ async fn websocket_disconnect_terminates_running_pty_exec() {
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["bash"],"mode":"pty","terminal":{"cols":80,"rows":24}}"#,
     )
     .await;
@@ -1694,9 +1622,10 @@ async fn websocket_disconnect_terminates_running_pty_exec() {
     let attach_token = body["attach_token"].as_str().unwrap().to_string();
 
     let (base, server) = serve_live_app(app).await;
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}/api/v1/pty/{pty_id}"))
-        .await
-        .unwrap();
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("{base}/api/v2/workspaces/pty/{pty_id}"))
+            .await
+            .unwrap();
     ws.send(WsMessage::Text(
         serde_json::json!({"type":"auth","token":attach_token})
             .to_string()
@@ -1727,7 +1656,7 @@ async fn websocket_failed_auth_does_not_consume_lease() {
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["printf","hello"],"mode":"pty","terminal":{"cols":80,"rows":24}}"#,
     )
     .await;
@@ -1736,9 +1665,10 @@ async fn websocket_failed_auth_does_not_consume_lease() {
     let attach_token = body["attach_token"].as_str().unwrap().to_string();
 
     let (base, server) = serve_live_app(app).await;
-    let (mut bad_ws, _) = tokio_tungstenite::connect_async(format!("{base}/api/v1/pty/{pty_id}"))
-        .await
-        .unwrap();
+    let (mut bad_ws, _) =
+        tokio_tungstenite::connect_async(format!("{base}/api/v2/workspaces/pty/{pty_id}"))
+            .await
+            .unwrap();
     bad_ws
         .send(WsMessage::Text(
             serde_json::json!({"type":"auth","token":"wrong"})
@@ -1755,9 +1685,10 @@ async fn websocket_failed_auth_does_not_consume_lease() {
     assert_eq!(error["type"], "error");
     assert_eq!(error["code"], "unauthorized");
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}/api/v1/pty/{pty_id}"))
-        .await
-        .unwrap();
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("{base}/api/v2/workspaces/pty/{pty_id}"))
+            .await
+            .unwrap();
     ws.send(WsMessage::Text(
         serde_json::json!({"type":"auth","token":attach_token})
             .to_string()
@@ -1785,7 +1716,7 @@ async fn launch_route_renders_typed_json_vars_into_steps_and_final_exec() {
 
     let (status, body) = post_json(
             app.clone(),
-            "/api/v1/launches/typed/run",
+            "/api/v2/workspaces/launches/typed/run",
             r#"{"vars":{"repo":"alpha","mode":"safe","debug":true,"count":3,"ratio":1.5},"mode":"wait"}"#,
         )
         .await;
@@ -1813,14 +1744,14 @@ async fn launch_route_renders_typed_json_vars_into_steps_and_final_exec() {
 
     let (status, body) = post_json(
         app,
-        "/api/v1/launches/typed/run",
+        "/api/v2/workspaces/launches/typed/run",
         r#"{"vars":{"repo":"alpha","mode":"bad","debug":true,"count":3}}"#,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_launch_var");
+    assert_eq!(body["error"], "invalid_launch_var");
     assert!(
-        body["error"]["message"]
+        body["message"]
             .as_str()
             .unwrap()
             .contains("invalid enum launch variable \"mode\""),
@@ -1838,7 +1769,7 @@ async fn launch_route_splices_passthrough_args() {
 
     let (status, body) = post_json(
         app,
-        "/api/v1/launches/args/run",
+        "/api/v2/workspaces/launches/args/run",
         r#"{"args":["--skill","fresh-eyes","review this"],"mode":"wait"}"#,
     )
     .await;
@@ -1864,14 +1795,14 @@ async fn launch_route_rejects_disallowed_args_with_typed_error() {
 
     let (status, body) = post_json(
         app,
-        "/api/v1/launches/echo/run",
+        "/api/v2/workspaces/launches/echo/run",
         r#"{"args":["--skill","fresh-eyes"],"mode":"wait"}"#,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_launch_args");
+    assert_eq!(body["error"], "invalid_launch_args");
     assert!(
-        body["error"]["message"]
+        body["message"]
             .as_str()
             .unwrap()
             .contains("does not allow passthrough args"),
@@ -1888,27 +1819,32 @@ async fn metadata_routes_return_data_envelopes() {
     write_fake_runtime(&fake_runtime, &fake_running_runtime_script(&log));
     let app = app_for_config(http_operation_config(&dir, &fake_runtime));
 
-    let (status, body) = get_json(app.clone(), "/api/v1/status?target=default").await;
+    let (status, body) = get_json(app.clone(), "/api/v2/workspaces/status?target=default").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
     assert_eq!(body["data"]["target"], "default");
 
-    let (status, body) = get_json(app.clone(), "/api/v1/status/all").await;
+    let (status, body) = get_json(app.clone(), "/api/v2/workspaces/status/all").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
     assert_eq!(body["data"][0]["target"], "default");
 
-    let (status, body) = get_json(app.clone(), "/api/v1/targets").await;
+    let (status, body) = get_json(app.clone(), "/api/v2/workspaces/targets").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
     assert_eq!(body["data"][0]["target"], "default");
 
-    let (status, body) = post_json(app.clone(), "/api/v1/up", r#"{"target":"default"}"#).await;
+    let (status, body) = post_json(
+        app.clone(),
+        "/api/v2/workspaces/up",
+        r#"{"target":"default"}"#,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
     assert_eq!(body["data"]["target"], "default");
 
-    let (status, body) = get_json(app.clone(), "/api/v1/launches").await;
+    let (status, body) = get_json(app.clone(), "/api/v2/workspaces/launches").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
     let launches = body["data"].as_array().unwrap();
@@ -1923,7 +1859,7 @@ async fn metadata_routes_return_data_envelopes() {
             .any(|entry| { entry["name"] == "echo" && entry["allow_args"] == false })
     );
 
-    let (status, body) = get_json(app, "/api/v1/launches/echo").await;
+    let (status, body) = get_json(app, "/api/v2/workspaces/launches/echo").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
     assert_eq!(body["data"]["name"], "echo");
@@ -1946,10 +1882,6 @@ async fn status_all_accepts_required_context_from_flattened_query() {
             r#"
 schema_version = "1"
 
-[http]
-enabled = true
-listen = "127.0.0.1:0"
-enabled_actions = ["status"]
 
 [runtime]
 type = "podman"
@@ -1979,16 +1911,16 @@ stop_when_idle = false
     .unwrap();
     let app = app_for_config(config);
 
-    let (status, body) = get_json(app.clone(), "/api/v1/status/all").await;
+    let (status, body) = get_json(app.clone(), "/api/v2/workspaces/status/all").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(
-        body["error"]["message"]
+        body["message"]
             .as_str()
             .unwrap()
             .contains("missing required context key")
     );
 
-    let (status, body) = get_json(app, "/api/v1/status/all?context.tenant=acme").await;
+    let (status, body) = get_json(app, "/api/v2/workspaces/status/all?context.tenant=acme").await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
@@ -2000,11 +1932,11 @@ async fn unknown_launch_route_returns_not_found_json_error() {
     write_fake_runtime(&fake_runtime, &fake_running_runtime_script(&log));
     let app = app_for_config(http_operation_config(&dir, &fake_runtime));
 
-    let (status, body) = get_json(app, "/api/v1/launches/missing").await;
+    let (status, body) = get_json(app, "/api/v2/workspaces/launches/missing").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["ok"], false);
-    assert_eq!(body["error"]["code"], "not_found");
-    assert_eq!(body["error"]["message"], "unknown launch \"missing\"");
+    assert_eq!(body["error"], "not_found");
+    assert_eq!(body["message"], "unknown launch \"missing\"");
 }
 
 #[tokio::test]
@@ -2015,54 +1947,55 @@ async fn malformed_json_mode_output_and_launch_var_errors_are_stable() {
     write_fake_runtime(&fake_runtime, &fake_running_runtime_script(&log));
     let app = app_for_config(http_operation_config(&dir, &fake_runtime));
 
-    let (status, body) = post_json(app.clone(), "/api/v1/run", r#"{"command":["x"]"#).await;
+    let (status, body) =
+        post_json(app.clone(), "/api/v2/workspaces/run", r#"{"command":["x"]"#).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_request");
+    assert_eq!(body["error"], "invalid_request");
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["x"],"mode":"stream"}"#,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_mode");
+    assert_eq!(body["error"], "invalid_mode");
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["x"],"output":["stdout","stdout"]}"#,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_output");
+    assert_eq!(body["error"], "invalid_output");
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         r#"{"command":["x"],"output":[]}"#,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_output");
+    assert_eq!(body["error"], "invalid_output");
 
     let (status, body) = post_json(
         app.clone(),
-        "/api/v1/launches/echo/run",
+        "/api/v2/workspaces/launches/echo/run",
         r#"{"vars":{"bogus":1}}"#,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_launch_var");
+    assert_eq!(body["error"], "invalid_launch_var");
 
     let (status, body) = post_json(
         app,
-        "/api/v1/launches/echo/run",
+        "/api/v2/workspaces/launches/echo/run",
         r#"{"vars":{"repo":null}}"#,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "invalid_launch_var");
+    assert_eq!(body["error"], "invalid_launch_var");
 }
 
 #[tokio::test]
@@ -2155,10 +2088,15 @@ required = true
     write_fake_runtime(&engine, &script);
     let app = app_for_config(config);
     for (status, body) in [
-        get_json(app.clone(), "/api/v1/targets").await,
-        get_json(app.clone(), "/api/v1/status?target=default").await,
-        get_json(app.clone(), "/api/v1/status/all").await,
-        post_json(app.clone(), "/api/v1/up", r#"{"target":"default"}"#).await,
+        get_json(app.clone(), "/api/v2/workspaces/targets").await,
+        get_json(app.clone(), "/api/v2/workspaces/status?target=default").await,
+        get_json(app.clone(), "/api/v2/workspaces/status/all").await,
+        post_json(
+            app.clone(),
+            "/api/v2/workspaces/up",
+            r#"{"target":"default"}"#,
+        )
+        .await,
     ] {
         assert_eq!(status, StatusCode::OK, "{body}");
         let row = body["data"].get(0).unwrap_or(&body["data"]);
@@ -2174,6 +2112,6 @@ required = true
         }
     }
     write_fake_runtime(&engine, &script.replace("2000000000", "0"));
-    let (status, body) = post_json(app, "/api/v1/up", r#"{"target":"default"}"#).await;
+    let (status, body) = post_json(app, "/api/v2/workspaces/up", r#"{"target":"default"}"#).await;
     assert!(!status.is_success(), "{body}");
 }

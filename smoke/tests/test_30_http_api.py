@@ -17,35 +17,34 @@ from awsmoke.http_api import HttpClient, HttpDaemon
 
 def assert_error(response, status: HTTPStatus, code: str) -> None:
     assert response.status == status
-    assert response.body["ok"] is False
-    assert response.body["error"]["code"] == code
+    assert response.body["error"] == code
 
 
 def test_http_bearer_auth_and_not_found(host: Host) -> None:
     with HttpDaemon(host) as http:
-        missing = http.get("/api/v1/targets", token="")
+        missing = http.get("/api/v2/workspaces/targets", token="")
         assert_error(missing, HTTPStatus.UNAUTHORIZED, "unauthorized")
 
-        wrong = http.get("/api/v1/targets", token="not-the-token")
+        wrong = http.get("/api/v2/workspaces/targets", token="not-the-token")
         assert_error(wrong, HTTPStatus.UNAUTHORIZED, "unauthorized")
 
-        not_found = http.get("/api/v1/not-a-route")
+        not_found = http.get("/api/v2/workspaces/not-a-route")
         assert_error(not_found, HTTPStatus.NOT_FOUND, "not_found")
 
 
 def test_http_metadata_routes(host: Host) -> None:
     with HttpDaemon(host) as http:
-        targets = http.get("/api/v1/targets")
+        targets = http.get("/api/v2/workspaces/targets")
         assert targets.status == HTTPStatus.OK
         assert targets.body["ok"] is True
         assert host.target in {entry["target"] for entry in targets.body["data"]}
 
-        status = http.get(f"/api/v1/status?target={host.target}")
+        status = http.get(f"/api/v2/workspaces/status?target={host.target}")
         assert status.status == HTTPStatus.OK
         assert status.body["ok"] is True
         assert status.body["data"]["target"] == host.target
 
-        all_status = http.get("/api/v1/status/all")
+        all_status = http.get("/api/v2/workspaces/status/all")
         assert all_status.status == HTTPStatus.OK
         assert all_status.body["ok"] is True
         assert isinstance(all_status.body["data"], list)
@@ -55,10 +54,10 @@ def test_http_up_route(host: Host) -> None:
     gateway(host, "remove", host.target, timeout=180)
 
     with HttpDaemon(host) as http:
-        response = http.post("/api/v1/up", {"target": host.target})
+        response = http.post("/api/v2/workspaces/up", {"target": host.target})
         if host.runtime == "colima":
             assert_error(response, HTTPStatus.INTERNAL_SERVER_ERROR, "operation_failed")
-            assert "local_ssh.mode = \"listen\"" in response.body["error"]["message"]
+            assert response.body["message"] == "internal operation failed"
             return
         if host.runtime == "apple_container":
             assert_error(response, HTTPStatus.INTERNAL_SERVER_ERROR, "operation_failed")
@@ -73,13 +72,13 @@ def test_http_stop_and_remove_routes(host: Host) -> None:
     gateway(host, "run", host.target, "--", "/bin/true", timeout=300).assert_success()
 
     with HttpDaemon(host) as http:
-        stop = http.post("/api/v1/stop", {"target": host.target})
+        stop = http.post("/api/v2/workspaces/stop", {"target": host.target})
         assert stop.status == HTTPStatus.OK
         assert stop.body["ok"] is True
         assert stop.body["data"]["container"]
         assert stop.body["data"]["stopped"] is True
 
-        remove = http.post("/api/v1/remove", {"target": host.target})
+        remove = http.post("/api/v2/workspaces/remove", {"target": host.target})
         assert remove.status == HTTPStatus.OK
         assert remove.body["ok"] is True
         assert remove.body["data"]["container"]
@@ -89,7 +88,7 @@ def test_http_stop_and_remove_routes(host: Host) -> None:
 def test_http_run_wait_exit_codes_and_output_selection(host: Host) -> None:
     with HttpDaemon(host) as http:
         success = http.post(
-            "/api/v1/run",
+            "/api/v2/workspaces/run",
             {
                 "target": host.target,
                 "command": ["/bin/bash", "-lc", "printf ok-out; printf ok-err >&2"],
@@ -104,7 +103,7 @@ def test_http_run_wait_exit_codes_and_output_selection(host: Host) -> None:
         assert "stderr" not in success.body
 
         failed = http.post(
-            "/api/v1/run",
+            "/api/v2/workspaces/run",
             {
                 "target": host.target,
                 "command": ["/bin/bash", "-lc", "printf failed; exit 7"],
@@ -119,7 +118,7 @@ def test_http_run_wait_exit_codes_and_output_selection(host: Host) -> None:
 def test_http_run_wait_json_output_projection(host: Host) -> None:
     with HttpDaemon(host) as http:
         projected = http.post(
-            "/api/v1/run",
+            "/api/v2/workspaces/run",
             {
                 "target": host.target,
                 "command": [
@@ -142,7 +141,7 @@ def test_http_run_wait_json_output_projection(host: Host) -> None:
         assert "stdout" not in projected.body
 
         invalid = http.post(
-            "/api/v1/run",
+            "/api/v2/workspaces/run",
             {
                 "target": host.target,
                 "command": [
@@ -169,7 +168,7 @@ def test_http_run_wait_json_output_projection(host: Host) -> None:
 def test_http_run_detach(host: Host) -> None:
     with HttpDaemon(host) as http:
         response = http.post(
-            "/api/v1/run",
+            "/api/v2/workspaces/run",
             {
                 "target": host.target,
                 "mode": "detach",
@@ -287,23 +286,23 @@ def test_http_shutdown_signal_terminates_active_pty_process(host: Host) -> None:
 
 def test_http_run_validation_errors(host: Host) -> None:
     with HttpDaemon(host) as http:
-        empty = http.post("/api/v1/run", {"target": host.target, "command": []})
+        empty = http.post("/api/v2/workspaces/run", {"target": host.target, "command": []})
         assert_error(empty, HTTPStatus.BAD_REQUEST, "invalid_request")
 
         mode = http.post(
-            "/api/v1/run",
+            "/api/v2/workspaces/run",
             {"target": host.target, "mode": "stream", "command": ["true"]},
         )
         assert_error(mode, HTTPStatus.BAD_REQUEST, "invalid_mode")
 
         output = http.post(
-            "/api/v1/run",
+            "/api/v2/workspaces/run",
             {"target": host.target, "output": ["stdout", "stdout"], "command": ["true"]},
         )
         assert_error(output, HTTPStatus.BAD_REQUEST, "invalid_output")
 
         detach_output = http.post(
-            "/api/v1/run",
+            "/api/v2/workspaces/run",
             {
                 "target": host.target,
                 "mode": "detach",
@@ -316,7 +315,7 @@ def test_http_run_validation_errors(host: Host) -> None:
 
 def test_http_launch_metadata_and_run(host: Host) -> None:
     with HttpDaemon(host) as http:
-        launches = http.get("/api/v1/launches")
+        launches = http.get("/api/v2/workspaces/launches")
         assert launches.status == HTTPStatus.OK
         assert launches.body["ok"] is True
         launch_metadata = {entry["name"]: entry for entry in launches.body["data"]}
@@ -325,7 +324,7 @@ def test_http_launch_metadata_and_run(host: Host) -> None:
         assert launch_metadata["smoke-echo"]["allow_args"] is False
         assert launch_metadata["smoke-args"]["allow_args"] is True
 
-        detail = http.get("/api/v1/launches/smoke-echo")
+        detail = http.get("/api/v2/workspaces/launches/smoke-echo")
         assert detail.status == HTTPStatus.OK
         assert detail.body["ok"] is True
         assert detail.body["data"]["target"] == host.target
@@ -333,7 +332,7 @@ def test_http_launch_metadata_and_run(host: Host) -> None:
         assert set(detail.body["data"]["vars"]) == {"flag", "name"}
 
         run = http.post(
-            "/api/v1/launches/smoke-echo/run",
+            "/api/v2/workspaces/launches/smoke-echo/run",
             {
                 "vars": {"name": host.name, "flag": True},
             },
@@ -344,7 +343,7 @@ def test_http_launch_metadata_and_run(host: Host) -> None:
         assert run.body["stdout"] == f"smoke:{host.name}:true"
 
         args_run = http.post(
-            "/api/v1/launches/smoke-args/run",
+            "/api/v2/workspaces/launches/smoke-args/run",
             {
                 "args": ["left", "right"],
             },
@@ -357,17 +356,17 @@ def test_http_launch_metadata_and_run(host: Host) -> None:
 
 def test_http_launch_validation_errors(host: Host) -> None:
     with HttpDaemon(host) as http:
-        unknown = http.get("/api/v1/launches/not-real")
+        unknown = http.get("/api/v2/workspaces/launches/not-real")
         assert_error(unknown, HTTPStatus.NOT_FOUND, "not_found")
 
         invalid = http.post(
-            "/api/v1/launches/smoke-echo/run",
+            "/api/v2/workspaces/launches/smoke-echo/run",
             {"vars": {"name": ["bad"]}},
         )
         assert_error(invalid, HTTPStatus.BAD_REQUEST, "invalid_launch_var")
 
         invalid_args = http.post(
-            "/api/v1/launches/smoke-echo/run",
+            "/api/v2/workspaces/launches/smoke-echo/run",
             {"vars": {"name": host.name}, "args": ["not-allowed"]},
         )
         assert_error(invalid_args, HTTPStatus.BAD_REQUEST, "invalid_launch_args")
@@ -375,16 +374,16 @@ def test_http_launch_validation_errors(host: Host) -> None:
 
 def test_http_action_allowlist_blocks_disabled_route(host: Host) -> None:
     with HttpDaemon(host, config_path=host.http_limited_config_path) as http:
-        targets = http.get("/api/v1/targets")
+        targets = http.get("/api/v2/workspaces/targets")
         assert targets.status == HTTPStatus.OK
 
-        run = http.post("/api/v1/run", {"target": host.target, "command": ["true"]})
+        run = http.post("/api/v2/workspaces/run", {"target": host.target, "command": ["true"]})
         assert_error(run, HTTPStatus.FORBIDDEN, "disabled_action")
 
-        stop = http.post("/api/v1/stop", {"target": host.target})
+        stop = http.post("/api/v2/workspaces/stop", {"target": host.target})
         assert_error(stop, HTTPStatus.FORBIDDEN, "disabled_action")
 
-        remove = http.post("/api/v1/remove", {"target": host.target})
+        remove = http.post("/api/v2/workspaces/remove", {"target": host.target})
         assert_error(remove, HTTPStatus.FORBIDDEN, "disabled_action")
 
 
@@ -506,7 +505,7 @@ def _wait_for_http_command(
     last = None
     while time.monotonic() < deadline:
         last = http.post(
-            "/api/v1/run",
+            "/api/v2/workspaces/run",
             {
                 "target": host.target,
                 "command": ["/bin/bash", "-lc", command],
@@ -548,7 +547,7 @@ def _start_long_running_pty(
     child_pidfile: str,
 ) -> object:
     response = http.post(
-        "/api/v1/run",
+        "/api/v2/workspaces/run",
         {
             "target": host.target,
             "mode": "pty",
@@ -591,7 +590,7 @@ class _RawHttpWait:
     def __enter__(self) -> socket.socket:
         payload = json.dumps(self.body).encode("utf-8")
         request = (
-            b"POST /api/v1/run HTTP/1.1\r\n"
+            b"POST /api/v2/workspaces/run HTTP/1.1\r\n"
             b"Host: localhost\r\n"
             + f"Authorization: Bearer {self.daemon.host.http_token}\r\n".encode("ascii")
             + b"Content-Type: application/json\r\n"

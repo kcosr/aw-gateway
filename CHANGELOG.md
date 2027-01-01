@@ -2,7 +2,22 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- One [HTTP API](docs/http-api.md) now serves workspace actions and builds.
+  Replace the old shared or anonymous listener with named caller keys and
+  target grants. Move workspace requests to `/api/v2/workspaces/` and read
+  error codes from `error`. The standard binary includes both Podman and
+  Modal peer builds. This supersedes the build instructions in the #5
+  and #6 entries below. Remove `--features peer` from build scripts.
+  ([#10](https://github.com/kcosr/aw-gateway/pull/10))
+
 ### Added
+
+- List live builds with `status farm --all --json` or `GET /api/v2/sessions`.
+  Select ephemeral containers over SSH with `up` and `status` using the
+  same `--session-id` as `run` and `stop`.
+  ([#10](https://github.com/kcosr/aw-gateway/pull/10))
 
 - Send remote builds to an offline [Modal sandbox](docs/guides/peer-builds.md#build-on-modal)
   using the experimental `peer` build. Set `backend = "modal"` on the

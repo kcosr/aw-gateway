@@ -120,8 +120,9 @@ They also allow `add-key`, `add-host-key`, `add-container-key`,
 `client-config` and `client-bundle`. **Both `add-host-key` and `add-key`
 can authorize new login keys for the host account.**
 
-SSH `up` accepts only an optional target. SSH `status` returns JSON.
-Use `status --all` for ephemeral sessions. Select target sizes with
+Use the same ID with `up box --session-id job`, `status box --session-id job`,
+`run box --session-id job -- pwd` and `stop box --session-id job`.
+SSH `status` returns JSON. Use `status --all` to list containers. Select sizes with
 [local `up --var`](resources.md#container-resource-limits).
 
 For example, this restricted dispatcher allows discovery and status.

@@ -184,7 +184,6 @@ fn stopped_container_is_still_present_until_removed() {
     assert!(!dir.path().join("container").exists());
 }
 
-#[cfg(feature = "peer")]
 #[test]
 fn listener_configuration_cannot_disable_local_operations() {
     for invalid in [

@@ -2,7 +2,7 @@
 
 [AW Gateway](../README.md) · [Documentation](README.md)
 
-For the experimental peer build, see [remote build commands](guides/peer-builds.md#run-and-collect).
+For peer targets, see [remote build commands](guides/peer-builds.md#run-and-collect).
 
 Use `aw-gateway --help` for the host CLI or `aw-gateway COMMAND --help` for
 a command's options. `aw-gateway help` prints the [SSH dispatch](ssh.md)
@@ -85,6 +85,7 @@ and `resources`. To change size, start a new session.
 up [target] [--json] [--session-id ID] [--var name=value]...
 status [target] [--json] [--session-id ID]
 status --all [--json]
+status <peer> --all [--json]
 stop [target] [--session-id ID]
 remove [target] [--session-id ID]
 reconcile <target> [--dry-run] [--json]
@@ -103,6 +104,8 @@ reconcile --all [--dry-run] [--json]
   with `container: null` confirms absence. An inconclusive lookup exits nonzero.
 - `status --all` lists tracked Modal sessions in the current context and
   existing managed containers for the current user from runtime labels.
+  `status farm --all --json` lists live builds for the caller and profile
+  configured on the peer target `farm`.
   It omits uncreated targets and unrelated or unlabeled containers.
   Omit both the target and `--session-id` with `--all`.
 - `stop` stops the selected container. `remove` stops it if needed and
@@ -167,8 +170,8 @@ client-bundle [target] [--identity-file PATH] [--rotate-key]
 `connect` starts or reuses a container and proxies the current SSH stream
 to its SSH endpoint. Key and client file commands that select a container
 need a fixed SSH target. [SSH dispatch](ssh.md) accepts `--session-id` for
-`connect`, `run`, `launch`, `stop` and `remove`. SSH `up` accepts only an
-optional target and SSH `status` always prints JSON.
+`connect`, `up`, `status`, `run`, `launch`, `stop` and `remove`. SSH `status`
+always prints JSON.
 
 - `add-host-key` adds a public key to the host account's
   `~/.ssh/authorized_keys`. `add-container-key` adds it to the target

@@ -1,6 +1,6 @@
 # Build on another Gateway
 
-**Experimental.** Build both binaries with `cargo build --locked --features peer --bin aw-gateway`. Keep a separate copy of the result before building Gateway again. The feature selects the new HTTP contract at compile time. The standard build still provides the [original HTTP API](../http-api.md). Each process serves one contract.
+The standard Gateway binary includes the peer client and the [HTTP service](../http-api.md). Use `cargo build --locked --bin aw-gateway` when building from source.
 
 Run one service with rootless Podman, [Modal](#build-on-modal) or both. Use the CLI from a machine with no container engine. Select a remote by its local target name. The service owns the guest, so closing the client leaves accepted work running. Each guest runs one command or transfer at a time.
 
@@ -71,14 +71,14 @@ Give each caller a separate, high-entropy bearer key. Hash its exact bytes witho
 
 Profiles list the launches a caller can run. An exported launch fixes its target, absolute program and working directory. It can take enum or boolean variables. It cannot accept extra arguments, host steps or a launch environment. Gateway checks the merged policy, including inherited mounts and steps. **Uploading a Makefile grants the ability to run project code.** For a fixed report, use a separate profile with trusted inputs and no upload grant. Grant `run` explicitly to permit arbitrary guest commands. Leave secrets out of the image, target environment and build inputs.
 
-Validate and start the service with the peer build.
+Validate and start the service.
 
 ```sh
 aw-gateway --config server.toml config validate
 aw-gateway --config server.toml http
 ```
 
-Use a dedicated listener. The old `enabled_actions` and shared `auth` settings are invalid here. The listener and `config validate` check HTTP settings. Local CLI commands, SSH and cleanup still load a syntactically valid file with an invalid HTTP section.
+Use `workspace_targets` and `workspace_actions` on a caller only if it also needs access to [other local workspaces](../http-api.md#authentication-and-permissions). The listener and `config validate` check HTTP settings. Local CLI commands, SSH and cleanup still load a syntactically valid file with an invalid HTTP section.
 
 ## Configure the client
 
@@ -156,7 +156,7 @@ for an operation whose outcome is unknown.
 
 ## Run and collect
 
-Use a reviewed directory containing a Makefile with a `smoke` goal that produces `out/`. Choose fresh IDs. The following Linux example uses the peer build with the client configuration in its usual location.
+Use a reviewed directory containing a Makefile with a `smoke` goal that produces `out/`. Choose fresh IDs. This Linux example uses the client configuration in its usual location.
 
 ```sh
 sid="$(cat /proc/sys/kernel/random/uuid)"
@@ -171,6 +171,7 @@ aw-gateway cp --session-id "$sid" --compress farm:/work/src/out ./reports
 aw-gateway stop farm --session-id "$sid"
 ```
 
+- Use `aw-gateway status farm --all --json` to find live session IDs for your caller and this profile. Each entry shows its latest operation ID and deadline.
 - Omit `--detach --json` to follow immediately. Following returns the command's exit code. Ctrl+C stops observation. For an interactive shell use a local target. Peer commands run with closed stdin.
 - Collect reports even after a failed build. Use fresh destinations. `cp` supports filters and optional gzip inside AWCP1. Copies stay inside the workspace and exclude its private state. A download is published only after the receiver verifies the stream and the completed operation.
 - To cancel the active operation, use `aw-gateway cancel farm --session-id "$sid" --operation-id "$op"`. **Cancellation discards that guest and its files.** A stale cancellation cannot interrupt the next job.
@@ -179,7 +180,7 @@ aw-gateway stop farm --session-id "$sid"
 
 ## Recovery
 
-`status` reports deadlines in Unix seconds. Reading status and output never extends a deadline. Stop, expiry and service restart discard the guest, files and output. Restart marks uncollected artifacts as `discarded_by_restart`. A previously recorded exit remains available for 24 hours after closure. An interrupted operation has status `unknown` if its exit was never recorded. Gateway retains a spent ID after the receipt expires. This experimental journal accepts 100,000 distinct sessions over its lifetime. Use a new session for new work.
+`status` reports deadlines in Unix seconds. Reading status and output never extends a deadline. Stop, expiry and service restart discard the guest, files and output. Restart marks uncollected artifacts as `discarded_by_restart`. A previously recorded exit remains available for 24 hours after closure. An interrupted operation has status `unknown` if its exit was never recorded. Gateway retains a spent ID after the receipt expires. The journal accepts 100,000 distinct sessions over its lifetime. Use a new session for new work.
 
 Gateway reports `command_timeout` when a command or transfer exceeds its time limit and `output_limit` if a command emits more than 1 GiB across both streams. In either case it removes the guest and then records the operation as cancelled. When Modal confirms that a command never started, Gateway reports `not_started` and marks the operation cancelled after removal. An uncertain launch still has status `unknown`. Avoid exit code 125 on Podman, which reserves it for runtime errors. Gateway treats that code on Podman as an unknown outcome and discards the guest. Modal returns a confirmed 125 as an ordinary command exit.
 
@@ -187,18 +188,23 @@ Only one service can hold the journal in the account's Gateway state directory. 
 
 If the service died during Podman creation, even an empty lookup can predate a late Podman process. Keep the slot reserved. Check the service log and include `podman ps --external` when inspecting the dedicated store. Resolve any storage-only residue with the host operator. If no guest ever appears, a host reboot settles whether the create process can still run. Restart Gateway with its original state to finish recovery. Never delete the journal to free a slot.
 
-Use this build for isolated qualification. Docker, Colima and Apple Container remain local targets.
+Managed build profiles support Podman and Modal. Docker, Colima and Apple Container support [workspace operations](../http-api.md#routes).
 
 ## HTTP client reference
 
-The experimental listener serves HTTP/1.1 under `/api/v2`. Send one
+The listener serves HTTP/1.1 under `/api/v2`. Send one
 `Authorization: Bearer <key>` header on every request. Use JSON for control
 messages up to 64 KiB. Use identity HTTP content encoding for all bodies.
 Use 1–64 ASCII letters, digits, underscores or hyphens for each ID.
 
 1. `GET /profiles` lists the caller's profile names, exported launch variables,
    grants, backend, guest networking and effective deadlines. A Modal
-   profile also reports its fixed resource selection.
+   profile also reports its fixed resource selection. The top-level
+   `workspace_targets` and `workspace_actions` describe direct workspace access.
+   `GET /sessions` lists live sessions for this caller. Filter with `?profile=checks`.
+   Pages contain up to 128 entries ordered by session ID. When `next` is
+   non-null, pass it as `after` with the same filter to read the next page.
+   A terminated session remains accessible by ID until its receipt expires.
 2. `PUT /sessions/{sid}` with `{"profile":"checks","backend":"podman"}`
    opens a session. Use `"backend":"modal"` for hosted profiles.
    An omitted backend requests Podman. A 202

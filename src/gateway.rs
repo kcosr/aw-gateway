@@ -62,7 +62,6 @@ mod execution;
 mod failures;
 mod health;
 mod host_socket_exposures;
-#[cfg(not(feature = "peer"))]
 mod http;
 mod identity;
 mod identity_token;
@@ -72,7 +71,6 @@ mod listener;
 mod modal;
 mod model;
 mod ops;
-#[cfg(feature = "peer")]
 mod peer;
 mod published_port;
 mod reconcile;
@@ -88,7 +86,6 @@ use client::{read_default_selection, resolve_target_selection};
 #[cfg(test)]
 use container_spec::DEFAULT_SESSION_SHELL_ENV;
 use control_sockets::render_control_socket_paths;
-#[cfg(not(feature = "peer"))]
 use execution::PreparedExecution;
 use execution::{OperationRunner, run_container_command_with_runtime};
 use health::run_argv_with_options;
@@ -182,7 +179,6 @@ pub async fn run_with_context(args: GatewayArgs, context: RuntimeContext) -> any
     let (log_config, console) =
         gateway_logging(cfg.as_ref().ok(), args.command.as_ref(), &context)?;
     let _logging = logging::init_gateway(log_config, args.log_level.as_deref(), console, &context)?;
-    #[cfg(feature = "peer")]
     if let Ok(cfg) = &cfg
         && let Some(exit) = peer::dispatch(cfg, args.command.as_ref(), &context).await?
     {
@@ -194,7 +190,6 @@ pub async fn run_with_context(args: GatewayArgs, context: RuntimeContext) -> any
     let (operation, json) = match args.command {
         Some(GatewayCommand::Config(_)) => {
             let cfg = cfg?;
-            #[cfg(feature = "peer")]
             peer::validate(&cfg)?;
             if cfg.modal.is_some() {
                 modal::store::check_config(&cfg)?;
@@ -260,14 +255,10 @@ pub async fn run_with_context(args: GatewayArgs, context: RuntimeContext) -> any
             let json = targets.json;
             (GatewayOperation::from_targets_args(targets), json)
         }
-        #[cfg(not(feature = "peer"))]
-        Some(GatewayCommand::Http) => return http::serve(cfg?).await,
-        #[cfg(feature = "peer")]
         Some(GatewayCommand::Http) => {
             anyhow::ensure!(context.is_empty(), "the peer listener accepts no context");
             return peer::serve(cfg?).await;
         }
-        #[cfg(feature = "peer")]
         Some(GatewayCommand::Logs { .. } | GatewayCommand::Cancel(_)) => {
             let _ = cfg?;
             anyhow::bail!("expected a configured peer target")
@@ -327,7 +318,6 @@ fn gateway_console(cfg: Option<&GatewayConfig>, command: Option<&GatewayCommand>
     let Some(cfg) = cfg else {
         return Console::Configured;
     };
-    #[cfg(feature = "peer")]
     if peer::is_remote(cfg, command) {
         return Console::Disabled;
     }
@@ -604,10 +594,10 @@ fn gateway_help_text(cfg: &GatewayConfig) -> String {
     let mut lines = vec!["AW Gateway commands:".to_string(), String::new()];
     let commands = [
         (
-            "up [target]",
+            "up [target] [--session-id ID]",
             "Start or reuse the container and print readiness",
         ),
-        ("status [target]", "Show container status"),
+        ("status [target] [--session-id ID]", "Show container status"),
         ("status --all", "List your managed containers"),
         ("targets", "List configured targets"),
         (
@@ -620,8 +610,11 @@ fn gateway_help_text(cfg: &GatewayConfig) -> String {
             "launch <name> [--session-id ID] [--var key=value]",
             "Run a configured launch",
         ),
-        ("stop [target]", "Stop the container"),
-        ("remove [target]", "Stop and remove the container"),
+        ("stop [target] [--session-id ID]", "Stop the container"),
+        (
+            "remove [target] [--session-id ID]",
+            "Stop and remove the container",
+        ),
         ("show-default", "Show your default target"),
         ("set-default <target>", "Set your default target"),
         ("reset-default", "Reset default target to the site default"),
@@ -897,7 +890,6 @@ fn launch_arg_utf8_error(role: LaunchRunArgRole) -> &'static str {
     }
 }
 
-#[cfg(not(feature = "peer"))]
 async fn prepare_run_execution_with_config(
     cfg: GatewayConfig,
     target: Option<String>,
@@ -915,7 +907,6 @@ async fn prepare_run_execution_with_config(
         .map_err(OperationError::operation_failed)
 }
 
-#[cfg(not(feature = "peer"))]
 async fn prepare_launch_execution_with_config(
     cfg: GatewayConfig,
     name: &str,
@@ -1241,6 +1232,8 @@ fn target_entries(
     validate_supplied_context(&cfg.context_vars, context)?;
     let default_target = if cfg.targets.containers.is_empty() {
         None
+    } else if origin == Origin::Http {
+        cfg.default_target().map(str::to_owned)
     } else {
         let user = UserContext::current()?;
         let saved = client::read_default_selection(&user).transpose()?;
@@ -1288,7 +1281,6 @@ fn target_entries(
                 default: false,
             });
         }
-        #[cfg(feature = "peer")]
         for (name, peer) in &cfg.targets.peers {
             entries.push(TargetEntry {
                 target: name.clone(),

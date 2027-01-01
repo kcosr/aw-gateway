@@ -22,10 +22,6 @@ path = "src/bin/aw-container-bootstrap.rs"
 name = "aw-ssh-command-filter"
 path = "src/bin/aw-ssh-command-filter.rs"
 
-[features]
-# Qualification build for the replacement HTTP contract.
-peer = ["dep:hyper-util", "dep:rustls", "dep:tokio-rustls", "tokio-util/io"]
-
 [dependencies]
 access-async-contracts = { path = "../access-runtime/crates/access-async-contracts", version = "=0.4.2" }
 access-execution-context = { path = "../access-runtime/crates/access-execution-context", version = "=0.4.2" }
@@ -43,13 +39,12 @@ futures-util = "0.3.32"
 glob = "0.3.2"
 getrandom = "0.3.4"
 globset = "0.4.22"
-# Include the client dependencies in the default license inventory.
 hyper = { version = "1.9.0", features = ["client", "server", "http1"] }
-hyper-util = { optional = true, version = "0.1.20", features = ["tokio", "service"] }
+hyper-util = { version = "0.1.20", features = ["tokio", "service"] }
 ignore = "0.4.35"
 libc = "0.2.177"
 portable-pty = "0.9"
-rustls = { optional = true, version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.145", features = ["raw_value"] }
 sha2 = "0.10.9"
@@ -57,8 +52,8 @@ shell-words = "1.1.0"
 time = { version = "0.3.47", features = ["formatting"] }
 tempfile = "3.23.0"
 tokio = { version = "1.54.1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-rustls = { optional = true, version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
-tokio-util = "0.7.18"
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7.18", features = ["io"] }
 toml = "0.9.8"
 tracing = "0.1.41"
 tracing-appender = "0.2.4"

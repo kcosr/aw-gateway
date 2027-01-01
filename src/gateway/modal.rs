@@ -6,7 +6,6 @@
 //! the former and fences any late acknowledgements via the record revision.
 mod bridge;
 mod lifecycle;
-#[cfg(feature = "peer")]
 pub(super) mod peer;
 mod projection;
 mod recovery;

@@ -432,7 +432,6 @@ fn constructs_targets_request_without_rendering_flags() {
 fn constructs_status_and_status_all_requests_without_json() {
     assert_eq!(
         GatewayOperation::from_status_args(StatusArg {
-            #[cfg(feature = "peer")]
             operation_id: None,
             target: Some("dev".into()),
             all: false,
@@ -446,7 +445,6 @@ fn constructs_status_and_status_all_requests_without_json() {
     );
     assert_eq!(
         GatewayOperation::from_status_args(StatusArg {
-            #[cfg(feature = "peer")]
             operation_id: None,
             target: None,
             all: true,
@@ -460,11 +458,8 @@ fn constructs_status_and_status_all_requests_without_json() {
 #[test]
 fn constructs_run_request() {
     let operation = GatewayOperation::from_run_args(RunArgs {
-        #[cfg(feature = "peer")]
         operation_id: None,
-        #[cfg(feature = "peer")]
         detach: false,
-        #[cfg(feature = "peer")]
         json: false,
         target: Some("dev".into()),
         session_id: Some("abc123".into()),
@@ -538,10 +533,13 @@ fn assert_ssh_operation_request(
 #[test]
 fn constructs_operation_requests_from_ssh_actions() {
     assert_ssh_operation_request(
-        GatewayAction::Up(Some("dev".into())),
+        GatewayAction::Up(TargetSessionAction {
+            target: Some("dev".into()),
+            session_id: Some("abc123".into()),
+        }),
         GatewayOperation::Up {
             target: Some("dev".into()),
-            session_id: None,
+            session_id: Some("abc123".into()),
             vars: SuppliedTargetVars::default(),
         },
         SshRenderOptions::default(),
@@ -554,11 +552,8 @@ fn constructs_operation_requests_from_ssh_actions() {
             command: vec!["cargo".into(), "test".into()],
         }),
         GatewayOperation::from_run_args(RunArgs {
-            #[cfg(feature = "peer")]
             operation_id: None,
-            #[cfg(feature = "peer")]
             detach: false,
-            #[cfg(feature = "peer")]
             json: false,
             target: Some("dev".into()),
             session_id: Some("abc123".into()),
@@ -587,11 +582,11 @@ fn constructs_operation_requests_from_ssh_actions() {
     );
     assert_ssh_operation_request(
         GatewayAction::Status(StatusAction {
+            session_id: None,
             target: Some("dev".into()),
             all: false,
         }),
         GatewayOperation::from_status_args(StatusArg {
-            #[cfg(feature = "peer")]
             operation_id: None,
             target: Some("dev".into()),
             all: false,
@@ -602,11 +597,11 @@ fn constructs_operation_requests_from_ssh_actions() {
     );
     assert_ssh_operation_request(
         GatewayAction::Status(StatusAction {
+            session_id: None,
             target: None,
             all: true,
         }),
         GatewayOperation::from_status_args(StatusArg {
-            #[cfg(feature = "peer")]
             operation_id: None,
             target: None,
             all: true,
@@ -699,17 +694,19 @@ fn preserves_ssh_render_options_for_metadata_actions() {
 fn status_ssh_requests_ignore_transport_json_and_render_as_status_operations() {
     assert_ssh_operation_request(
         GatewayAction::Status(StatusAction {
+            session_id: Some("abc123".into()),
             target: Some("dev".into()),
             all: false,
         }),
         GatewayOperation::Status {
             target: Some("dev".into()),
-            session_id: None,
+            session_id: Some("abc123".into()),
         },
         SshRenderOptions::default(),
     );
     assert_ssh_operation_request(
         GatewayAction::Status(StatusAction {
+            session_id: None,
             target: None,
             all: true,
         }),

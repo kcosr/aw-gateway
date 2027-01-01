@@ -1,3 +1,5 @@
+//! Workspace operations use the same typed commands and runtime as CLI and SSH.
+//! Caller authentication and transport belong to the single HTTP listener.
 use super::ops::{
     CanonicalLaunchVarValue, GatewayOperation, GatewayOperationResult, LaunchPassthroughArgs,
     OperationExecutionOptions, OperationMode, Origin, OutputSelection, SuppliedLaunchVars,
@@ -11,14 +13,14 @@ use crate::config::GatewayConfig;
 use crate::context::{RuntimeContext, deserialize_context_object};
 use crate::gateway::ops::ExecutionOutcome;
 use crate::runtime::{ContainerPtySession, ContainerPtySize};
-use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Json, middleware};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,12 +33,10 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-mod auth;
 mod output_projection;
 mod response;
 
 use crate::secret::constant_time_eq;
-use auth::{authorize, authorize_action};
 use output_projection::{OutputFormat, OutputFormats};
 use response::{
     ErrorCode, HttpError, execution_response, internal_operation_error_response,
@@ -56,88 +56,129 @@ const PTY_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const WAIT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const WAIT_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone)]
-pub(super) struct AppState {
-    config: Arc<GatewayConfig>,
+#[derive(Clone, Default)]
+pub(super) struct Workspaces {
     pty_leases: Arc<PtyLeaseManager>,
     pty_shutdown: PtyShutdown,
     wait_shutdown: WaitShutdown,
 }
 
-pub(super) async fn serve(cfg: GatewayConfig) -> anyhow::Result<()> {
-    if !cfg.http.enabled {
-        anyhow::bail!("http listener is disabled in config");
+#[derive(Clone)]
+struct AppState {
+    config: Arc<GatewayConfig>,
+    actions: Arc<[String]>,
+    workspaces: Workspaces,
+}
+
+impl AppState {
+    // A service caller's default comes from its grant, never the account's
+    // saved CLI selection (which can change while serving).
+    fn target(&self, target: Option<String>) -> Option<String> {
+        target.or_else(|| self.config.default_target().map(str::to_owned))
     }
-    let addr = cfg.http.listen_addr()?;
-    let pty_leases = Arc::new(PtyLeaseManager::default());
-    let pty_shutdown = PtyShutdown::default();
-    let wait_shutdown = WaitShutdown::default();
-    let app = router(AppState {
-        config: Arc::new(cfg),
-        pty_leases: pty_leases.clone(),
-        pty_shutdown: pty_shutdown.clone(),
-        wait_shutdown: wait_shutdown.clone(),
-    });
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(listen = %addr, "http listener started");
-    let shutdown_leases = pty_leases.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            tracing::info!("http shutdown signal received; giving active wait operations grace");
-            wait_shutdown
-                .cancel_active_after_grace(WAIT_SHUTDOWN_GRACE, WAIT_SHUTDOWN_WAIT_TIMEOUT)
-                .await;
-            tracing::info!("http shutdown signal received; canceling active pty sessions");
-            pty_shutdown
-                .cancel_active_and_wait(PTY_SHUTDOWN_WAIT_TIMEOUT)
-                .await;
-            tracing::info!("http shutdown canceling prepared pty leases");
-            shutdown_leases.cancel_all().await;
-            tracing::info!("http shutdown pty cancellation complete");
-        })
-        .await?;
-    Ok(())
-}
 
-fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/api/v1/status", get(status))
-        .route("/api/v1/status/all", get(status_all))
-        .route("/api/v1/targets", get(targets))
-        .route("/api/v1/up", post(up))
-        .route("/api/v1/stop", post(stop))
-        .route("/api/v1/remove", post(remove))
-        .route("/api/v1/launches", get(launches))
-        .route("/api/v1/launches/{name}", get(launch_show))
-        .route("/api/v1/launches/{name}/run", post(launch_run))
-        .route("/api/v1/run", post(run))
-        .route("/api/v1/pty/{pty_id}", get(pty_attach))
-        .fallback(not_found)
-        .with_state(state)
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            let _ = signal.recv().await;
+    fn allow(&self, action: &str) -> Result<(), super::ops::OperationError> {
+        if self.actions.iter().any(|a| a == action) {
+            return Ok(());
         }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+        Err(super::ops::OperationError::disabled_action(format!(
+            "http action {action:?} is disabled"
+        )))
     }
+}
+
+impl Workspaces {
+    // Filter before dispatch, including implicit selection, launch lookup and PTY preparation.
+    // Never let an authenticated profile imply direct access to its underlying target.
+    pub(super) fn routes(
+        &self,
+        cfg: &GatewayConfig,
+        settings: &super::peer::Settings,
+    ) -> anyhow::Result<Router> {
+        let mut grants = BTreeMap::new();
+        for (name, caller) in &settings.callers {
+            let Some(first) = caller.workspace_targets.first() else {
+                continue;
+            };
+            let mut scoped = cfg.clone();
+            for launch in cfg.launches.keys() {
+                if !caller
+                    .workspace_targets
+                    .contains(&cfg.effective_launch(launch)?.target)
+                {
+                    scoped.launches.remove(launch);
+                }
+            }
+            scoped
+                .targets
+                .containers
+                .retain(|t, _| caller.workspace_targets.contains(t));
+            if !scoped
+                .default_target()
+                .is_some_and(|t| scoped.targets.containers.contains_key(t))
+            {
+                scoped.default_target = Some(first.clone());
+            }
+            grants.insert(
+                name.clone(),
+                AppState {
+                    config: Arc::new(scoped),
+                    actions: caller.workspace_actions.clone().into(),
+                    workspaces: self.clone(),
+                },
+            );
+        }
+        let grants = Arc::new(grants);
+        Ok(workspace_actions().route_layer(middleware::from_fn(
+            move |Extension(caller): Extension<String>,
+                  mut req: axum::extract::Request,
+                  next: middleware::Next| {
+                let grant = grants.get(&caller).cloned();
+                async move {
+                    let Some(state) = grant else {
+                        return operation_error_response(
+                            super::ops::OperationError::disabled_action(
+                                "workspace access is disabled",
+                            ),
+                        );
+                    };
+                    req.extensions_mut().insert(state);
+                    next.run(req).await
+                }
+            },
+        )))
+    }
+
+    // Each connection must present the single-use ticket in its first frame.
+    pub(super) fn terminals(&self) -> Router {
+        Router::new()
+            .route("/workspaces/pty/{pty_id}", get(pty_attach))
+            .with_state(self.clone())
+    }
+
+    pub(super) async fn shutdown(&self) {
+        tokio::join!(
+            self.wait_shutdown
+                .cancel_active_after_grace(WAIT_SHUTDOWN_GRACE, WAIT_SHUTDOWN_WAIT_TIMEOUT),
+            self.pty_shutdown
+                .cancel_active_and_wait(PTY_SHUTDOWN_WAIT_TIMEOUT),
+            self.pty_leases.cancel_all()
+        );
+    }
+}
+
+fn workspace_actions() -> Router {
+    Router::new()
+        .route("/workspaces/status", get(status))
+        .route("/workspaces/status/all", get(status_all))
+        .route("/workspaces/targets", get(targets))
+        .route("/workspaces/up", post(up))
+        .route("/workspaces/stop", post(stop))
+        .route("/workspaces/remove", post(remove))
+        .route("/workspaces/launches", get(launches))
+        .route("/workspaces/launches/{name}", get(launch_show))
+        .route("/workspaces/launches/{name}/run", post(launch_run))
+        .route("/workspaces/run", post(run))
 }
 
 #[derive(Default)]
@@ -322,7 +363,7 @@ impl PtyLeaseManager {
             pty_id: pty_id.clone(),
             attach_token,
             session_id,
-            attach_url: format!("/api/v1/pty/{pty_id}"),
+            attach_url: format!("/api/v2/workspaces/pty/{pty_id}"),
         })
     }
 
@@ -376,16 +417,12 @@ async fn finish_pty_lease(
     }
 }
 
-async fn status(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-) -> Response {
-    handle_metadata(state, headers, "status", || {
+async fn status(Extension(state): Extension<AppState>, RawQuery(query): RawQuery) -> Response {
+    handle_metadata(&state, "status", || {
         let query = parse_status_query(query.as_deref())?;
         Ok((
             GatewayOperation::Status {
-                target: query.target,
+                target: state.target(query.target),
                 session_id: query.session_id,
             },
             query.context,
@@ -394,12 +431,8 @@ async fn status(
     .await
 }
 
-async fn status_all(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-) -> Response {
-    handle_metadata(state, headers, "status", || {
+async fn status_all(Extension(state): Extension<AppState>, RawQuery(query): RawQuery) -> Response {
+    handle_metadata(&state, "status", || {
         let query = parse_status_query(query.as_deref())?;
         if query.target.is_some() || query.session_id.is_some() {
             return Err(HttpError::invalid_request(
@@ -411,19 +444,19 @@ async fn status_all(
     .await
 }
 
-async fn targets(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    handle_metadata(state, headers, "targets", || {
+async fn targets(Extension(state): Extension<AppState>) -> Response {
+    handle_metadata(&state, "targets", || {
         Ok((GatewayOperation::Targets, RuntimeContext::empty()))
     })
     .await
 }
 
-async fn up(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    handle_metadata(state, headers, "up", || {
+async fn up(Extension(state): Extension<AppState>, body: Bytes) -> Response {
+    handle_metadata(&state, "up", || {
         let request: UpRequest = parse_body(&body, ErrorCode::InvalidRequest)?;
         Ok((
             GatewayOperation::Up {
-                target: request.target,
+                target: state.target(request.target),
                 session_id: request.session_id,
                 vars: Default::default(),
             },
@@ -433,12 +466,12 @@ async fn up(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> R
     .await
 }
 
-async fn stop(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    handle_metadata(state, headers, "stop", || {
+async fn stop(Extension(state): Extension<AppState>, body: Bytes) -> Response {
+    handle_metadata(&state, "stop", || {
         let request: LifecycleRequest = parse_body(&body, ErrorCode::InvalidRequest)?;
         Ok((
             GatewayOperation::Stop {
-                target: request.target,
+                target: state.target(request.target),
                 session_id: request.session_id,
             },
             request.context.unwrap_or_default(),
@@ -447,12 +480,12 @@ async fn stop(State(state): State<AppState>, headers: HeaderMap, body: Bytes) ->
     .await
 }
 
-async fn remove(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    handle_metadata(state, headers, "remove", || {
+async fn remove(Extension(state): Extension<AppState>, body: Bytes) -> Response {
+    handle_metadata(&state, "remove", || {
         let request: LifecycleRequest = parse_body(&body, ErrorCode::InvalidRequest)?;
         Ok((
             GatewayOperation::Remove {
-                target: request.target,
+                target: state.target(request.target),
                 session_id: request.session_id,
             },
             request.context.unwrap_or_default(),
@@ -461,19 +494,15 @@ async fn remove(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
     .await
 }
 
-async fn launches(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    handle_metadata(state, headers, "launches", || {
+async fn launches(Extension(state): Extension<AppState>) -> Response {
+    handle_metadata(&state, "launches", || {
         Ok((GatewayOperation::Launches, RuntimeContext::empty()))
     })
     .await
 }
 
-async fn launch_show(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Response {
-    handle_metadata(state, headers, "launch-show", || {
+async fn launch_show(Extension(state): Extension<AppState>, Path(name): Path<String>) -> Response {
+    handle_metadata(&state, "launch-show", || {
         Ok((
             GatewayOperation::LaunchShow { name },
             RuntimeContext::empty(),
@@ -483,17 +512,16 @@ async fn launch_show(
 }
 
 async fn launch_run(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(state): Extension<AppState>,
     Path(name): Path<String>,
     body: Bytes,
 ) -> Response {
-    let request: LaunchRunRequest = match authorize_action(&state, &headers, "launch").await {
+    let request: LaunchRunRequest = match state.allow("launch") {
         Ok(()) => match parse_body(&body, ErrorCode::InvalidLaunchVar) {
             Ok(request) => request,
             Err(err) => return err.into_response(),
         },
-        Err(err) => return err.into_response(),
+        Err(err) => return operation_error_response(err),
     };
     let context = request.context.clone().unwrap_or_default();
     if is_pty_mode(request.mode.as_deref()) {
@@ -524,13 +552,13 @@ async fn launch_run(
     .await
 }
 
-async fn run(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    let request: RunRequest = match authorize_action(&state, &headers, "run").await {
+async fn run(Extension(state): Extension<AppState>, body: Bytes) -> Response {
+    let request: RunRequest = match state.allow("run") {
         Ok(()) => match parse_body(&body, ErrorCode::InvalidRequest) {
             Ok(request) => request,
             Err(err) => return err.into_response(),
         },
-        Err(err) => return err.into_response(),
+        Err(err) => return operation_error_response(err),
     };
     if let Err(err) = validate_run_command(&request.command) {
         return err.into_response();
@@ -548,7 +576,7 @@ async fn run(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> 
         Err(err) => return err.into_response(),
     };
     let operation = GatewayOperation::Run {
-        target: request.target,
+        target: state.target(request.target),
         session_id: request.session_id,
         cwd: request.cwd,
         command: request.command,
@@ -565,7 +593,7 @@ async fn run(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> 
 }
 
 async fn pty_attach(
-    State(state): State<AppState>,
+    State(state): State<Workspaces>,
     Path(pty_id): Path<String>,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -866,7 +894,7 @@ async fn prepare_pty_run(state: AppState, request: RunRequest) -> Response {
     };
     let prepared = match prepare_run_execution_with_config(
         (*state.config).clone(),
-        request.target,
+        state.target(request.target),
         request.session_id,
         request.cwd,
         request.command,
@@ -877,7 +905,7 @@ async fn prepare_pty_run(state: AppState, request: RunRequest) -> Response {
         Ok(prepared) => prepared,
         Err(err) => return operation_error_response(err),
     };
-    match state.pty_leases.insert(prepared, terminal).await {
+    match state.workspaces.pty_leases.insert(prepared, terminal).await {
         Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
         Err(err) => internal_operation_error_response(err, "PTY run lease creation failed"),
     }
@@ -904,7 +932,7 @@ async fn prepare_pty_launch(state: AppState, name: String, request: LaunchRunReq
         Ok(prepared) => prepared,
         Err(err) => return operation_error_response(err),
     };
-    match state.pty_leases.insert(prepared, terminal).await {
+    match state.workspaces.pty_leases.insert(prepared, terminal).await {
         Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
         Err(err) => internal_operation_error_response(err, "PTY launch lease creation failed"),
     }
@@ -929,7 +957,7 @@ async fn execute_http_wait(
     output_formats: OutputFormats,
     context: RuntimeContext,
 ) -> Response {
-    let (cancel, active) = state.wait_shutdown.register();
+    let (cancel, active) = state.workspaces.wait_shutdown.register();
     let guard = OperationCancelGuard {
         token: cancel.clone(),
     };
@@ -974,32 +1002,17 @@ async fn execute_http_execution_direct(
     }
 }
 
-async fn not_found(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    uri: axum::http::Uri,
-) -> Response {
-    if !uri.path().starts_with("/api/v1/") {
-        return HttpError::not_found("route not found").into_response();
-    }
-    match authorize(&state, &headers).await {
-        Ok(()) => HttpError::not_found("route not found").into_response(),
-        Err(err) => err.into_response(),
-    }
-}
-
 async fn handle_metadata(
-    state: AppState,
-    headers: HeaderMap,
+    state: &AppState,
     action: &'static str,
     operation: impl FnOnce() -> Result<(GatewayOperation, RuntimeContext), HttpError>,
 ) -> Response {
-    let (operation, context) = match authorize_action(&state, &headers, action).await {
+    let (operation, context) = match state.allow(action) {
         Ok(()) => match operation() {
             Ok(operation) => operation,
             Err(err) => return err.into_response(),
         },
-        Err(err) => return err.into_response(),
+        Err(err) => return operation_error_response(err),
     };
     match execute_operation(
         (*state.config).clone(),

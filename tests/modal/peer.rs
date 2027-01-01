@@ -356,6 +356,45 @@ fn transfer(view: &Value, name: &str) -> Vec<u8> {
 }
 
 #[test]
+fn list_sessions_is_caller_scoped_and_never_starts_a_guest() {
+    let farm = Farm::new();
+    let list = || parse(farm.cli(&["status", "farm", "--all", "--json"]).success());
+    assert_eq!(list()["sessions"], json!([]));
+    let view = farm.ready(ALICE, "one");
+    let bob = farm.ready(BOB, "two");
+    let visible = list();
+    let items = visible["sessions"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["session_id"], "one");
+    assert_eq!(items[0]["backend"], "modal");
+    assert_eq!(items[0]["deadline"], view["deadline"]);
+    assert_eq!(
+        farm.http(BOB, "GET /api/v2/sessions", "", "").1["sessions"][0]["session_id"],
+        "two"
+    );
+    assert_eq!(
+        farm.http(ALICE, "GET /api/v2/workspaces/targets", "", "").0,
+        403
+    );
+    assert_eq!(
+        farm.http(ALICE, "GET /api/v2/sessions?profile=hidden", "", "")
+            .0,
+        403
+    );
+    assert_eq!(
+        farm.http(ALICE, "GET /api/v2/sessions?after=one", "", "").1["sessions"],
+        json!([])
+    );
+    farm.cli(&["status", "farm", "--all", "--session-id", "one"])
+        .failure();
+    farm.discard(ALICE, "one", &view);
+    farm.settled(ALICE, "one", "terminated");
+    assert_eq!(list()["sessions"], json!([]));
+    farm.discard(BOB, "two", &bob);
+    farm.settled(BOB, "two", "terminated");
+}
+
+#[test]
 fn a_client_builds_and_collects_reports() {
     let farm = Farm::new();
     let (status, offer) = farm.http(ALICE, "GET /api/v2/profiles", "", "");

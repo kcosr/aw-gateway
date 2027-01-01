@@ -2,7 +2,6 @@
 //! stream selects the root destination or becomes a command on the host.
 mod filters;
 mod paths;
-#[cfg(feature = "peer")]
 mod peer;
 mod receive;
 mod send;
@@ -114,7 +113,6 @@ pub(super) async fn run(
 ) -> Result<i32> {
     let plan = paths::Plan::parse(&args)?;
     let target = &plan.target;
-    #[cfg(feature = "peer")]
     if cfg.targets.peers.contains_key(target) {
         ensure!(
             context.is_empty(),

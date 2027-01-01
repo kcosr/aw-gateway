@@ -194,7 +194,6 @@ pub(super) struct ContainerChoices {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub(super) enum TargetBackend {
-    #[cfg(feature = "peer")]
     Peer {
         kind: &'static str,
         backend: crate::config::PeerBackend,

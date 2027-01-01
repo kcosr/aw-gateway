@@ -52,8 +52,8 @@ pub enum GatewayCommand {
     Status(StatusArg),
     /// List configured targets, resource choices and defaults.
     Targets(TargetsArgs),
+    /// Serve the workspace and managed build API configured in [http].
     Http,
-    #[cfg(feature = "peer")]
     /// Read the retained output of a peer command.
     Logs {
         #[command(flatten)]
@@ -65,7 +65,6 @@ pub enum GatewayCommand {
         #[arg(long)]
         follow: bool,
     },
-    #[cfg(feature = "peer")]
     /// Cancel an active peer operation and discard its entire guest and files.
     Cancel(PeerOperation),
     SetDefault(SetDefaultArgs),
@@ -167,13 +166,13 @@ pub struct ReconcileArgs {
 
 #[derive(Debug, Args, Clone)]
 pub struct StatusArg {
-    #[cfg(feature = "peer")]
     /// Read the saved result of one peer operation.
     #[arg(long)]
     pub operation_id: Option<String>,
 
     pub target: Option<String>,
 
+    /// List local instances, or live sessions for the selected peer profile.
     #[arg(long)]
     pub all: bool,
 
@@ -259,17 +258,14 @@ pub struct AddContainerKeyArgs {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    #[cfg(feature = "peer")]
     /// Submit work under this unique peer operation ID.
     #[arg(long)]
     pub operation_id: Option<String>,
 
-    #[cfg(feature = "peer")]
     /// Return after the peer accepts the operation.
     #[arg(long)]
     pub detach: bool,
 
-    #[cfg(feature = "peer")]
     #[arg(long, requires = "detach")]
     pub json: bool,
 
@@ -412,7 +408,6 @@ pub enum ServiceCommand {
     Disable { name: String },
 }
 
-#[cfg(feature = "peer")]
 #[derive(Debug, Args)]
 pub struct PeerOperation {
     pub target: String,

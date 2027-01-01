@@ -85,7 +85,9 @@ where
     builder
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT);
-    let conn = builder.serve_connection(TokioIo::new(io), TowerToHyperService::new(router));
+    let conn = builder
+        .serve_connection(TokioIo::new(io), TowerToHyperService::new(router))
+        .with_upgrades();
     tokio::pin!(conn);
     tokio::select! {
         result = &mut conn => result.context("HTTP/1 connection failed"),

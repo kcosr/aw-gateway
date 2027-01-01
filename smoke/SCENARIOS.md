@@ -154,19 +154,19 @@ an SSH local forward or directly to loopback for local hosts.
 | --- | --- |
 | Missing and incorrect bearer tokens return `401 unauthorized` | all enabled hosts |
 | Unknown API routes return the stable JSON error envelope | all enabled hosts |
-| `GET /api/v1/targets` lists the configured target | all enabled hosts |
-| `GET /api/v1/status?target=<target>` returns target status | all enabled hosts |
-| `GET /api/v1/status/all` returns a status list | all enabled hosts |
-| `POST /api/v1/up` starts supported targets, with expected unsupported-operation behavior for local-listen Colima and Apple Container targets | all enabled hosts |
-| `POST /api/v1/stop` and `POST /api/v1/remove` stop and remove a target | all enabled hosts |
-| `POST /api/v1/run` supports wait mode, output stream selection, nonzero exit reporting, and detach mode | all enabled hosts |
-| Disconnecting an HTTP wait-mode `POST /api/v1/run` terminates the in-container parent and child process tree | all enabled hosts |
+| `GET /api/v2/workspaces/targets` lists the configured target | all enabled hosts |
+| `GET /api/v2/workspaces/status?target=<target>` returns target status | all enabled hosts |
+| `GET /api/v2/workspaces/status/all` returns a status list | all enabled hosts |
+| `POST /api/v2/workspaces/up` starts supported targets, with expected unsupported-operation behavior for local-listen Colima and Apple Container targets | all enabled hosts |
+| `POST /api/v2/workspaces/stop` and `POST /api/v2/workspaces/remove` stop and remove a target | all enabled hosts |
+| `POST /api/v2/workspaces/run` supports wait mode, output stream selection, nonzero exit reporting, and detach mode | all enabled hosts |
+| Disconnecting an HTTP wait-mode `POST /api/v2/workspaces/run` terminates the in-container parent and child process tree | all enabled hosts |
 | Closing a PTY through its WebSocket or sending SIGINT to the HTTP server terminates the guest parent and child processes | all enabled hosts |
-| `POST /api/v1/run` wait mode can project JSON stdout into `stdout_json` without escaping it as text | all enabled hosts |
-| `POST /api/v1/run` wait mode reports invalid JSON projection in `output_errors` while preserving command exit code and raw captured output | all enabled hosts |
+| `POST /api/v2/workspaces/run` wait mode can project JSON stdout into `stdout_json` without escaping it as text | all enabled hosts |
+| `POST /api/v2/workspaces/run` wait mode reports invalid JSON projection in `output_errors` while preserving command exit code and raw captured output | all enabled hosts |
 | Invalid run requests return stable validation errors | all enabled hosts |
-| `GET /api/v1/launches` and launch detail routes expose launch metadata | all enabled hosts |
-| `POST /api/v1/launches/smoke-echo/run` validates typed variables and executes | all enabled hosts |
+| `GET /api/v2/workspaces/launches` and launch detail routes expose launch metadata | all enabled hosts |
+| `POST /api/v2/workspaces/launches/smoke-echo/run` validates typed variables and executes | all enabled hosts |
 | Unknown launches and invalid launch variables return stable errors | all enabled hosts |
 | A limited HTTP config blocks disabled `run`, `stop`, and `remove` actions with `403 disabled_action` | all enabled hosts |
 

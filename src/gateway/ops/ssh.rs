@@ -17,10 +17,10 @@ pub(in crate::gateway) struct SshRenderOptions {
 impl SshGatewayOperation {
     pub(in crate::gateway) fn from_action(action: &GatewayAction) -> OperationResult<Option<Self>> {
         Ok(match action {
-            GatewayAction::Up(target) => Some(Self {
+            GatewayAction::Up(action) => Some(Self {
                 operation: GatewayOperation::Up {
-                    target: target.clone(),
-                    session_id: None,
+                    target: action.target.clone(),
+                    session_id: action.session_id.clone(),
                     vars: Default::default(),
                 },
                 render: SshRenderOptions::default(),
@@ -126,7 +126,7 @@ impl GatewayOperation {
         } else {
             Self::Status {
                 target: action.target.clone(),
-                session_id: None,
+                session_id: action.session_id.clone(),
             }
         }
     }

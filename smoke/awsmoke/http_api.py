@@ -158,7 +158,7 @@ kill -{shlex.quote(signal)} $pids
                     f"with status {self.process.returncode}{self._stderr_tail()}"
                 )
             try:
-                response = self.client.get("/api/v1/targets")
+                response = self.client.get("/api/v2/workspaces/targets")
                 if response.status == HTTPStatus.OK:
                     return
             except (ConnectionError, TimeoutError, URLError, json.JSONDecodeError) as err:

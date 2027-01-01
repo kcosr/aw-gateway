@@ -630,10 +630,6 @@ pub(super) fn default_enabled_actions() -> Vec<String> {
     action::default_enabled_actions()
 }
 
-pub(super) fn default_http_listen() -> String {
-    "127.0.0.1:8080".into()
-}
-
 pub(super) fn default_inner_alias_template() -> String {
     "aw-{target}".into()
 }

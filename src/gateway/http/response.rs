@@ -181,10 +181,8 @@ impl IntoResponse for HttpError {
             self.status,
             Json(json!({
                 "ok": false,
-                "error": {
-                    "code": self.code.as_str(),
-                    "message": self.message,
-                },
+                "error": self.code.as_str(),
+                "message": self.message,
             })),
         )
             .into_response()

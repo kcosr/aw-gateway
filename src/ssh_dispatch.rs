@@ -13,7 +13,7 @@ pub enum Dispatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatewayAction {
     Connect(TargetSessionAction),
-    Up(Option<String>),
+    Up(TargetSessionAction),
     Run(RunAction),
     Launches {
         json: bool,
@@ -61,6 +61,7 @@ pub struct RunAction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatusAction {
+    pub session_id: Option<String>,
     pub target: Option<String>,
     pub all: bool,
 }
@@ -159,11 +160,11 @@ fn parse_native(
         "connect" if action_enabled(cfg, "connect") => {
             GatewayAction::Connect(parse_target_session_action("connect", words)?)
         }
-        "up" if words[1..].iter().any(|arg| arg.starts_with('-')) => {
-            anyhow::bail!("SSH up accepts only an optional target. --var is available on local up.")
+        "up" if action_enabled(cfg, "up") => {
+            GatewayAction::Up(parse_target_session_action("up", words)?)
         }
-        "up" if words.len() <= 2 && action_enabled(cfg, "up") => {
-            GatewayAction::Up(words.get(1).cloned())
+        "up" if words[1..].iter().any(|arg| arg.starts_with('-')) => {
+            anyhow::bail!("SSH up is disabled")
         }
         "run" if action_enabled(cfg, "run") => parse_run_action(words)?,
         "launches" if action_enabled(cfg, "launches") => GatewayAction::Launches {
@@ -217,36 +218,29 @@ fn parse_native(
 }
 
 fn parse_status_action(words: &[String]) -> anyhow::Result<GatewayAction> {
-    let mut action = StatusAction::default();
-    let mut index = 1;
-    if let Some(value) = words.get(index)
-        && !value.starts_with('-')
-    {
-        action.target = Some(value.clone());
-        index += 1;
+    let (action, all) = parse_session_options("status", words)?;
+    if all && (action.target.is_some() || action.session_id.is_some()) {
+        anyhow::bail!("--all cannot be combined with a target or session ID");
     }
-    while let Some(flag) = words.get(index).map(String::as_str) {
-        match flag {
-            "--all" => {
-                action.all = true;
-                index += 1;
-            }
-            "--json" => {
-                index += 1;
-            }
-            _ => anyhow::bail!("invalid status option {flag:?}"),
-        }
-    }
-    if action.all && action.target.is_some() {
-        anyhow::bail!("--all cannot be combined with a target");
-    }
-    Ok(GatewayAction::Status(action))
+    Ok(GatewayAction::Status(StatusAction {
+        target: action.target,
+        session_id: action.session_id,
+        all,
+    }))
 }
 
 fn parse_target_session_action(
     action_name: &str,
     words: &[String],
 ) -> anyhow::Result<TargetSessionAction> {
+    Ok(parse_session_options(action_name, words)?.0)
+}
+
+fn parse_session_options(
+    action_name: &str,
+    words: &[String],
+) -> anyhow::Result<(TargetSessionAction, bool)> {
+    let mut all = false;
     let mut action = TargetSessionAction::default();
     let mut index = 1;
     while let Some(arg) = words.get(index).map(String::as_str) {
@@ -256,6 +250,11 @@ fn parse_target_session_action(
             continue;
         }
         match arg {
+            "--all" if action_name == "status" => {
+                all = true;
+                index += 1;
+            }
+            "--json" if action_name == "status" => index += 1,
             "--session-id" => {
                 let value = words
                     .get(index + 1)
@@ -269,10 +268,10 @@ fn parse_target_session_action(
                 }
                 index += 1;
             }
-            _ => anyhow::bail!("invalid {action_name} option {arg:?}"),
+            _ => anyhow::bail!("invalid SSH {action_name} option"),
         }
     }
-    Ok(action)
+    Ok((action, all))
 }
 
 fn set_session_id(slot: &mut Option<String>, value: String) -> anyhow::Result<()> {
@@ -544,7 +543,13 @@ mod tests {
         );
         let action =
             parse_gateway_action("/opt/aw-gateway/bin/aw-gateway up default", &cfg).unwrap();
-        assert_eq!(action, Some(GatewayAction::Up(Some("default".into()))));
+        assert_eq!(
+            action,
+            Some(GatewayAction::Up(TargetSessionAction {
+                target: Some("default".into()),
+                session_id: None
+            }))
+        );
         let action = parse_gateway_action(
             "/opt/aw-gateway/bin/aw-gateway run default -- bash -l",
             &cfg,
@@ -559,6 +564,36 @@ mod tests {
                 command: vec!["bash".into(), "-l".into()],
             }))
         );
+    }
+
+    #[test]
+    fn up_and_status_select_the_same_ephemeral_session_as_run_and_stop() {
+        let cfg = SshDispatchConfig::default();
+        let target = Some("work".to_owned());
+        let session_id = Some("job".to_owned());
+        assert_eq!(
+            parse_gateway_action("up work --session-id job", &cfg).unwrap(),
+            Some(GatewayAction::Up(TargetSessionAction {
+                target: target.clone(),
+                session_id: session_id.clone()
+            }))
+        );
+        assert_eq!(
+            parse_gateway_action("status --session-id=job work --json", &cfg).unwrap(),
+            Some(GatewayAction::Status(StatusAction {
+                target,
+                session_id,
+                all: false
+            }))
+        );
+        for invalid in [
+            "status --all --session-id job",
+            "up --all",
+            "up work --session-id job --session-id other",
+            "status --session-id",
+        ] {
+            assert!(parse_gateway_action(invalid, &cfg).is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -627,11 +662,15 @@ mod tests {
             ),
             (
                 "up default",
-                Some(GatewayAction::Up(Some("default".into()))),
+                Some(GatewayAction::Up(TargetSessionAction {
+                    target: Some("default".into()),
+                    session_id: None,
+                })),
             ),
             (
                 "status default",
                 Some(GatewayAction::Status(StatusAction {
+                    session_id: None,
                     target: Some("default".into()),
                     all: false,
                 })),
@@ -689,6 +728,7 @@ mod tests {
         assert_eq!(
             parse_gateway_action("status --all", &cfg).unwrap(),
             Some(GatewayAction::Status(StatusAction {
+                session_id: None,
                 target: None,
                 all: true,
             }))
@@ -696,6 +736,7 @@ mod tests {
         assert_eq!(
             parse_gateway_action("status --all --json", &cfg).unwrap(),
             Some(GatewayAction::Status(StatusAction {
+                session_id: None,
                 target: None,
                 all: true,
             }))

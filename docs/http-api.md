@@ -2,104 +2,128 @@
 
 [AW Gateway](../README.md) · [Documentation](README.md)
 
-This page covers the standard build. The experimental peer build serves
-the [session API](guides/peer-builds.md#http-client-reference) instead.
+One `aw-gateway http` process serves two kinds of requests under `/api/v2`.
+Both use the same listener, TLS settings and caller keys. A caller can use
+either or both when granted access.
 
-The optional HTTP listener serves container operations. Use JSON requests
-for discovery, lifecycle management and execution. Interactive terminals
-also use a WebSocket. Modal sessions and launches are local CLI only.
+- **Container workspaces** use the same operations as the host CLI and
+  SSH dispatch. Start a workspace, run a command or launch, open a PTY,
+  inspect its state and stop or remove it. The target’s cleanup policy applies.
+- **Managed builds** use a named profile. The service keeps a Podman guest
+  or Modal sandbox for a sequence of uploads, commands and downloads. A job
+  can outlive the client. See the [build workflow](guides/peer-builds.md)
+  and [session routes](guides/peer-builds.md#http-client-reference).
 
-- [Start a read-only listener](#start-a-read-only-listener)
-- [Authentication and permissions](#authentication-and-permissions)
-- [Routes](#routes)
-- [Sessions and context](#sessions-and-context)
-- [Run a command](#run-a-command) or [a launch](#run-a-launch)
-- [Wait](#wait), [detach](#detach) or [open a terminal](#interactive-terminal)
-- [Errors](#errors)
+## Choosing an interface
+
+| Task | Host CLI | SSH to the Gateway host | HTTP client |
+| --- | --- | --- | --- |
+| Discover targets and launches | `targets`, `launches`, `launch show` | Same commands if enabled | [Workspace routes](#routes) |
+| Manage a container by target and session ID | `up`, `status`, `stop`, `remove` | Same commands if enabled | [Workspace routes](#routes) |
+| Run a command or named launch | `run`, `launch` | Same commands if enabled | [Wait](#wait), [detach](#detach) or [PTY](#interactive-terminal) |
+| Open a shell | `shell` or `connect` | Interactive shell or `connect` | Start a shell in PTY mode |
+| Transfer files | `cp` | SFTP or SCP through `connect` when allowed | Upload or download in a managed session |
+| Follow a remote build after reconnecting | `logs`, `status` on a peer | Use the peer CLI on the client | [Operation receipts and output](guides/peer-builds.md#http-client-reference) |
+
+SSH `connect` relays an SSH connection to a guest. HTTP terminals use the
+runtime’s PTY support. Neither guest SSH nor a second listener is needed to
+run a build. The HTTP workspace routes do not forward to peer targets.
 
 ## Start a read-only listener
 
-On a trusted, single-user host, add this block to a private copy of the
-[Gateway sample](../aw-gateway.sample.toml) named `gateway.toml`.
-Only local target discovery is enabled. It needs no container engine.
-Any client able to reach the socket can read this data.
+In a private directory, generate a client key and print its digest. Keep
+the key file on the client and put only the digest in the server configuration.
+
+```sh
+umask 077
+openssl rand -hex 32 | tr -d '\n' > viewer.key
+openssl dgst -sha256 viewer.key
+```
+
+Add the following to a copy of the [Gateway sample](../aw-gateway.sample.toml)
+named `gateway.toml`. Replace the placeholder with the 64 lowercase hex
+characters from the digest. This caller can list the sample target without
+starting the container engine.
 
 ```toml
 [http]
-enabled = true
 listen = "127.0.0.1:8080"
-enabled_actions = ["targets"]
+max_sessions = 1
+max_lifetime = "1h"
+idle_timeout = "10m"
+command_timeout = "10m"
 
-[http.auth]
-type = "none"
+[http.callers.viewer]
+token_hashes = ["<digest>"]
+max_sessions = 1
+workspace_targets = ["default"]
+workspace_actions = ["targets"]
 ```
 
-Validate the file and leave the server running.
+Validate and start the service.
 
 ```sh
 aw-gateway --config ./gateway.toml config validate
 aw-gateway --config ./gateway.toml http
 ```
 
-In another terminal, request the configured targets.
+From the directory containing the key, request the target list in another
+terminal. The response includes `ok` and a `data` array with `default`.
 
 ```sh
-curl --fail --silent --show-error http://127.0.0.1:8080/api/v1/targets
+printf 'Authorization: Bearer %s\n' "$(cat viewer.key)" |
+  curl --fail --silent --show-error -H @- http://127.0.0.1:8080/api/v2/workspaces/targets
 ```
 
-Expect `ok: true` and a `data` array containing the sample target `default`.
-Press Ctrl+C in the first terminal to stop the server. Restart it after
-any config change, including edits to targets, launches or authentication.
-The listener uses one configuration snapshot from startup.
+Press Ctrl+C to stop. Restart after configuration changes. Plan for any
+managed builds to finish and collect their files before a restart.
 
 ## Authentication and permissions
 
-The listener defaults to disabled, `127.0.0.1:8080`, no authentication and
-an empty action list. `aw-gateway http` exits nonzero with `http listener is
-disabled in config` unless enabled. Use one IP address and port, such as
-`127.0.0.1:8080` or `[::1]:8080`. An enabled listener requires at least one
-entry in `http.enabled_actions`.
+Omitting `[http]` disables the listener. Only `config validate` and `http`
+validate HTTP settings, so an invalid grant does not block local cleanup.
+A listener outside loopback requires a certificate and private key in
+`[http.tls]` as shown in the [server example](guides/peer-builds.md#configure-the-build-machine).
+Clients verify the server and supply a bearer key. Client certificates are
+unnecessary. Send one `Authorization: Bearer <key>` header per request.
+[WebSocket attachment](#interactive-terminal) uses its single-use ticket.
 
-Use bearer authentication on shared hosts and before granting command or
-lifecycle actions. It is required for non-loopback listeners. Replace the
-`[http.auth]` block with the following and substitute a private random token.
-Keep the file readable only by the account running Gateway.
+`GET /api/v2/profiles` shows the authenticated caller’s grants. List multiple
+`token_hashes` for key rotation under the same caller. Keep caller names
+stable because the service tracks sessions by caller name and session ID.
 
-```toml
-[http.auth]
-type = "bearer"
-token = "replace-with-a-private-random-token"
-```
+- Grant `workspace_targets` and `workspace_actions` together. Use exact
+  local container target names and actions from the table below.
+  The configured default applies when granted, otherwise the first target
+  listed for this caller is used. The CLI account’s saved default is ignored.
+  Callers with the same target can see the same workspaces. Review mounts,
+  host steps and all launches on that target. `run` permits arbitrary guest commands.
+- Grant `profiles` for managed sessions. A build profile alone grants no
+  workspace access. Use separate targets for the two kinds of work. The
+  session quotas and deadlines apply to managed builds. Workspace commands
+  follow the target’s normal runtime limits and [cleanup policy](lifecycle.md).
 
-Send `Authorization: Bearer <token>` on every JSON request. Use printable
-ASCII suitable for a header. The configured token must be nonempty, on one
-line and at most 4096 bytes. The [WebSocket attach](#interactive-terminal)
-uses a separate single-use token. Gateway does not terminate TLS. Keep
-traffic on loopback or protect it with a TLS-terminating reverse proxy and
-restrict direct access to the listener.
-
-Use the [action column](#routes) to grant only the operations clients need.
-All authorized callers share the server account's authority for those
-actions. `run` permits arbitrary guest commands. A `launch` may also invoke
-configured host steps. Review the target, its mounts and its launches.
-SSH permissions are separate. SSH attachment, key management, default
-selection, `shell`, `cp` and `reconcile` have no HTTP endpoints.
+When upgrading, replace the old `[http.auth]` and `enabled_actions` fields
+with caller grants. Move workspace requests from `/api/v1/` to
+`/api/v2/workspaces/` and read the [updated errors](#errors).
+Build session URLs stay under `/api/v2/sessions`. One standard binary
+handles both. Remove `--features peer` from build scripts.
 
 ## Routes
 
 | Method | Path | Action | Result |
 | --- | --- | --- | --- |
-| GET | `/api/v1/targets` | `targets` | Configured container targets |
-| GET | `/api/v1/status?target=ubuntu` | `status` | One container's status |
-| GET | `/api/v1/status/all` | `status` | Managed containers in this context |
-| POST | `/api/v1/up` | `up` | Readiness |
-| POST | `/api/v1/stop` | `stop` | Container name and `stopped` |
-| POST | `/api/v1/remove` | `remove` | Container name and `removed` |
-| GET | `/api/v1/launches` | `launches` | Launch summaries |
-| GET | `/api/v1/launches/{name}` | `launch-show` | Launch definition |
-| POST | `/api/v1/launches/{name}/run` | `launch` | Execute a launch |
-| POST | `/api/v1/run` | `run` | Execute a command |
-| GET | `/api/v1/pty/{pty_id}` | Attach token | Upgrade to WebSocket |
+| GET | `/api/v2/workspaces/targets` | `targets` | Configured container targets |
+| GET | `/api/v2/workspaces/status?target=ubuntu` | `status` | One container's status |
+| GET | `/api/v2/workspaces/status/all` | `status` | Managed containers in this context |
+| POST | `/api/v2/workspaces/up` | `up` | Readiness |
+| POST | `/api/v2/workspaces/stop` | `stop` | Container name and `stopped` |
+| POST | `/api/v2/workspaces/remove` | `remove` | Container name and `removed` |
+| GET | `/api/v2/workspaces/launches` | `launches` | Launch summaries |
+| GET | `/api/v2/workspaces/launches/{name}` | `launch-show` | Launch definition |
+| POST | `/api/v2/workspaces/launches/{name}/run` | `launch` | Execute a launch |
+| POST | `/api/v2/workspaces/run` | `run` | Execute a command |
+| GET | `/api/v2/workspaces/pty/{pty_id}` | Attach token | Upgrade to WebSocket |
 
 Discovery, status and lifecycle success responses use HTTP 200 with
 `ok` set to `true`. The `data` value is an array for `targets`,
@@ -116,7 +140,7 @@ from discovery and status. Choose resources with
 ## Sessions and context
 
 `up`, `stop`, `remove` and `run` accept `target`, `session_id` and `context`.
-An omitted target uses the default. A launch chooses its own target and
+Omit `target` to use the caller’s default. A launch chooses its own target and
 accepts `session_id` and `context`. For a fixed container omit `session_id`.
 For an ephemeral container use the same ID throughout a workflow. `up`,
 `run` and launch execution can generate a fresh ID, but wait and detach
@@ -125,7 +149,7 @@ See [session selection](cli.md#targets-and-sessions).
 
 Pass [delegated context](configuration.md#delegated-context) with each
 runtime request that needs it. For example, to start a fixed `repo` target
-configured with `tenant` and `workspace`, POST to `/api/v1/up`.
+configured with `tenant` and `workspace`, POST to `/api/v2/workspaces/up`.
 
 ```json
 {
@@ -140,17 +164,18 @@ containers. `status/all` accepts only context parameters. Both reject
 unknown or duplicate query keys.
 
 ```text
-GET /api/v1/status?target=repo&context.tenant=acme&context.workspace=web
-GET /api/v1/status/all?context.tenant=acme&context.workspace=web
+GET /api/v2/workspaces/status?target=repo&context.tenant=acme&context.workspace=web
+GET /api/v2/workspaces/status/all?context.tenant=acme&context.workspace=web
 ```
 
 ## Run a command
 
 The execution examples use the prepared `ubuntu` container from the
 [launch example](launches.md#try-a-launch). Add the listener block to
-that configuration with bearer auth and `enabled_actions = ["run", "launch"]`.
+that configuration with `workspace_targets = ["ubuntu"]` and
+`workspace_actions = ["run", "launch"]`.
 Restart the listener.
-Send the following body to `POST /api/v1/run` with the `run` action.
+Send the following body to `POST /api/v2/workspaces/run` with the `run` action.
 Supply `command` as a nonempty array of nonempty strings. The optional
 `cwd` selects the guest working directory.
 
@@ -168,7 +193,7 @@ Supply `command` as a nonempty array of nonempty strings. The optional
 ## Run a launch
 
 With the `launch` action enabled, send this body to
-`POST /api/v1/launches/report/run`. The `report` launch supplies the
+`POST /api/v2/workspaces/launches/report/run`. The `report` launch supplies the
 command and working directory policy.
 
 ```json
@@ -273,7 +298,7 @@ the effects on the container and its sessions.
 
 Set `mode` to `pty` and supply an initial terminal size. Set `cols` to
 10–500 and `rows` to 2–300. Cell pixel dimensions are optional. For
-example, POST this body to `/api/v1/run`.
+example, POST this body to `/api/v2/workspaces/run`.
 
 ```json
 {
@@ -296,7 +321,7 @@ includes a lease that expires in 30 seconds. Protect the returned token.
   "pty_id": "pty_abc123",
   "attach_token": "awpt_example",
   "session_id": null,
-  "attach_url": "/api/v1/pty/pty_abc123"
+  "attach_url": "/api/v2/workspaces/pty/pty_abc123"
 }
 ```
 
@@ -324,10 +349,10 @@ commands and expires prepared leases.
 
 ## Errors
 
-Gateway JSON errors use this envelope.
+Read `error` for the machine-readable code. Workspace handlers also return a message.
 
 ```json
-{"ok": false, "error": {"code": "invalid_request", "message": "command must not be empty"}}
+{"ok": false, "error": "invalid_request", "message": "command must not be empty"}
 ```
 
 | HTTP status | Gateway code |
@@ -338,7 +363,7 @@ Gateway JSON errors use this envelope.
 | 404 | `not_found` |
 | 500 | `operation_failed` |
 
-Validation and authorization errors include client-facing messages.
+An authentication failure returns `{"error":"unauthorized"}`.
 For internal failures, consult the server logs for details. Handle HTTP
 errors outside this envelope as well. The server rejects request bodies
 larger than 2 MiB with HTTP 413 before the operation runs. A rejected

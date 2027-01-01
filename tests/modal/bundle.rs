@@ -70,7 +70,7 @@ container_mounts = [{{ source = {prefix:?}, target = "/input", mode = "ro" }}]
 
 // On Linux, current_exe() returns a path ending in " (deleted)" after an
 // atomic replacement. The first request can arrive after the upgrade.
-#[cfg(all(target_os = "linux", not(feature = "peer")))]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn replacing_gateway_before_first_http_up_keeps_mixed_config_usable() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -89,9 +89,16 @@ async fn replacing_gateway_before_first_http_up_keeps_mixed_config_usable() {
         &format!(
             r#"
 [http]
-enabled = true
 listen = "{address}"
-enabled_actions = ["up"]
+max_sessions = 2
+idle_timeout = "30s"
+max_lifetime = "5m"
+command_timeout = "1m"
+[http.callers.operator]
+workspace_targets = ["default"]
+workspace_actions = ["up"]
+max_sessions = 1
+token_hashes = ["14a4a15ebe4559b69708ced6f8e4db20afb434dd506e6ea258e0c16ef71f2ef6"]
 
 [runtime]
 type = "podman"
@@ -128,7 +135,7 @@ stop_when_idle = false
         };
         fs::remove_file(gateway).unwrap();
         let body = r#"{"target":"default"}"#;
-        let request = format!("POST /api/v1/up HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let request = format!("POST /api/v2/workspaces/up HTTP/1.1\r\nAuthorization: Bearer bundle-key\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         socket.write_all(request.as_bytes()).await.unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).await.unwrap();
