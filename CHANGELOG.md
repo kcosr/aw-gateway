@@ -43,6 +43,11 @@
 
 ### Fixed
 
+- Wait for [Modal sandbox status](docs/guides/modal.md) to catch up when
+  the command router becomes ready first. This avoids a false `not_ready`
+  failure during startup. Update the Modal helper to pick up the fix.
+  ([#11](https://github.com/kcosr/aw-gateway/pull/11))
+
 - Gateway keeps [workspace cleanup](docs/http-api.md#capacity-and-shutdown)
   running after a client disconnects and allows up to 30 seconds on shutdown.
   Long workspace commands leave room for build status and cancellation.

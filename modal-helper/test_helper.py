@@ -342,6 +342,64 @@ class Helper(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.receive("failure"), dict(category="not_ready", stage="preflight"))
         self.sb.exec.aio.assert_not_awaited()
 
+    def readiness_sequence(self, *states):
+        self.sb.status.aio.side_effect = [
+            SimpleNamespace(state_name=state, termination_reason_name=None) for state in states
+        ]
+        # Substitute only the provider's backoff, keeping the channel and test clock real.
+        clock = self.enterContext(patch.object(provider, "asyncio", wraps=asyncio))
+        clock.sleep = AsyncMock()
+        return clock.sleep
+
+    async def test_create_waits_for_status_to_catch_up_without_recreating(self):
+        pause = self.readiness_sequence("starting", "ready")
+        await self.send("create", **CREATE)
+        await self.receive("prepared")
+        await self.send("authorize", timeout=CREATE["timeout"])
+        self.assertEqual(await self.receive("created"), dict(sandbox_id=SANDBOX))
+        await self.send("recorded")
+        self.assertEqual((await self.receive("state"))["state"], "ready")
+        self.sdk.Sandbox.create.aio.assert_awaited_once()
+        self.sb.wait_until_ready.aio.assert_awaited_once()
+        pause.assert_awaited_once_with(0.2)
+
+    async def test_resumed_startup_backs_off_only_while_starting(self):
+        pause = self.readiness_sequence("created", "scheduled", *(["starting"] * 4), "ready")
+        await self.send("ready", sandbox_id=SANDBOX)
+        self.assertEqual((await self.receive("state"))["state"], "ready")
+        self.assertEqual([call.args[0] for call in pause.await_args_list], [0.2, 0.4, 0.8, 1.6, 2, 2])
+        self.sb.wait_until_ready.aio.assert_awaited_once()
+        self.sdk.Sandbox.create.aio.assert_not_awaited()
+
+    async def test_readiness_poll_stops_on_changed_ownership(self):
+        self.readiness_sequence("starting", "ready")
+        self.sb.get_tags.aio.side_effect = [TAGS, TAGS, {"aw-generation": "other"}]
+        await self.send("ready", sandbox_id=SANDBOX)
+        self.assertEqual(await self.receive("failure"), dict(category="ownership", stage="ready"))
+        self.sb.status.aio.assert_awaited_once()
+
+    async def test_readiness_poll_stops_on_termination(self):
+        pause = self.readiness_sequence("scheduled", "terminated", "ready")
+        await self.send("ready", sandbox_id=SANDBOX)
+        self.assertEqual(await self.receive("failure"), dict(category="not_ready", stage="ready"))
+        pause.assert_awaited_once()
+
+    async def test_lost_parent_cancels_readiness_backoff(self):
+        pause = self.readiness_sequence("starting", "ready")
+        entered = asyncio.Event()
+
+        async def wait(delay):
+            entered.set()
+            await asyncio.Future()
+
+        pause.side_effect = wait
+        await self.send("ready", sandbox_id=SANDBOX)
+        await asyncio.wait_for(entered.wait(), 2)
+        self.parent.close()
+        self.assertEqual(await asyncio.wait_for(self.server, 2), 1)
+        self.sb.status.aio.assert_awaited_once()
+        self.sb.detach.aio.assert_awaited_once()
+
     async def test_lost_parent_during_readiness_cancels_task(self):
         started = asyncio.Event()
 
