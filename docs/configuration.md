@@ -94,7 +94,7 @@ identity of the `ubuntu` target.
 | Setting | Purpose |
 | --- | --- |
 | `access.method`, `local_ssh` | [SSH access or direct runtime execution](ssh.md). |
-| `owner_profiles` | [Exclusive owner sessions](owner.md) with independent worker pipes and PTYs on Linux Podman. |
+| `owner_profiles` | [Exclusive owner sessions](owner.md) with independent worker pipes and PTYs on Linux with Podman or [native Docker](guides/docker.md#prepare-an-owner-target). |
 | `owner_pty_slots` | Maximum concurrent terminals per [owner session](owner.md). Accepts 0 through 64. Defaults to 4 with a PTY profile. |
 | `identity`, `container_user`, `container_home` | [Bootstrap and session identity](#container-identity). |
 | `workspace`, `container_mounts`, `control_sockets`, `host_socket_exposures` | [Host paths and socket access](#workspaces-and-control-sockets). |

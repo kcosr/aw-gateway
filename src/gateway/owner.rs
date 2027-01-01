@@ -73,6 +73,16 @@ pub(super) fn verify_agent(stream: &UnixStream, expected: Option<i64>) -> anyhow
 }
 
 impl Runtime {
+    pub(super) async fn check_owner_engine(&self) -> anyhow::Result<()> {
+        if let Some(expected) = &self.docker_owner_engine {
+            ensure!(
+                self.container_runtime.docker_owner_engine().await? == *expected,
+                "Docker owner engine changed"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn check_owner(&self) -> anyhow::Result<()> {
         ensure!(
             self.target.owner_profiles.is_some(),

@@ -132,7 +132,7 @@ launch show <name> [--json]
 launch <name> [--session-id ID] [--var key=value]... [-- <args...>]
 ```
 
-`owner` starts a dedicated ephemeral Linux Podman container and prints a
+`owner` starts a dedicated ephemeral Linux Podman or Docker container and prints a
 single JSON line identifying its local endpoint. Use it from a controller
 with piped stdin and stdout. See the [owner protocol](owner.md).
 

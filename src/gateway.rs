@@ -1369,6 +1369,7 @@ struct Runtime {
     identity: RuntimeIdentity,
     paths: RuntimePaths,
     container_runtime: ContainerRuntime,
+    docker_owner_engine: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1717,8 +1718,16 @@ impl Runtime {
             session_id.as_deref(),
             &context,
         )?;
-        let container_runtime =
+        let mut container_runtime =
             ContainerRuntime::from_config(&cfg.runtime, &user.user, &user.home)?;
+        let docker_owner_engine = if target_cfg.owner_profiles.is_some()
+            && container_runtime.kind() == crate::config::ContainerRuntimeType::Docker
+        {
+            container_runtime.validate_recovery_endpoint().await?;
+            Some(container_runtime.docker_owner_engine().await?)
+        } else {
+            None
+        };
         let identity = RuntimeIdentity::resolve(
             target_name,
             launch_name,
@@ -1731,6 +1740,7 @@ impl Runtime {
         )?;
         let paths = RuntimePaths::resolve(&target_cfg, &identity, workspace, &context)?;
         let runtime = Runtime {
+            docker_owner_engine,
             local_resource_vars: None,
             cfg,
             context,
@@ -1802,6 +1812,7 @@ impl Runtime {
         if self.target.owner_profiles.is_some() {
             // The exclusive lock prevents a new mount while we check for an
             // idle guest left running by an earlier up, run or login.
+            self.check_owner_engine().await?;
             self.ensure_workspace_unmounted().await?;
         }
         let ready = self

@@ -451,6 +451,7 @@ fn test_runtime_from_parts(
     let container_state_dir_in_container =
         workspace_state_dir_in_container.join("containers/ubuntu-dev");
     Runtime {
+        docker_owner_engine: None,
         core_services: resources::CoreServices::for_target(&target),
         local_resource_vars: None,
         cfg,

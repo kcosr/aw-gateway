@@ -69,6 +69,45 @@ config=examples/docker/gateway-runtime-exec.toml
 "$BIN_DIR/aw-gateway" --config "$config" stop ubuntu
 ```
 
+## Prepare an owner target
+
+A local controller can run a worker alongside interactive terminals using
+the [Docker owner example](../../examples/docker/gateway-owner.toml).
+Set `runtime.docker_host` to the native Linux daemon's Unix socket. The
+daemon must run as root without user namespace remapping. Gateway verifies
+the agent's host PID against Docker, so a remote daemon, Docker Desktop
+or Colima cannot provide this mode. Keep a separate workspace root for
+each engine. Use an account trusted to administer the daemon.
+
+Build the Ubuntu base above, then add a non-root worker matching the host
+account and the Linux agent from the same Gateway build. Use an unused
+UID in the image and a private writable `/run/user/<uid>` on the host.
+
+```bash
+(
+  set -eu
+  context=$(mktemp -d)
+  trap 'rm -rf "$context"' EXIT
+  cp "$BIN_DIR/aw-container-agent" "$context/"
+  docker build --build-arg WORKER_UID="$(id -u)" --build-arg WORKER_GID="$(id -g)" \
+    -t aw-gateway/sandbox:latest -f - "$context" <<'EOF'
+FROM aw-gateway/ubuntu-base:latest
+ARG WORKER_UID
+ARG WORKER_GID
+RUN groupadd -f -g "$WORKER_GID" worker && \
+    useradd -M -u "$WORKER_UID" -g "$WORKER_GID" -d /work -s /bin/bash worker
+COPY aw-container-agent /usr/local/bin/
+EOF
+)
+config=examples/docker/gateway-owner.toml
+"$BIN_DIR/aw-gateway" --config "$config" config validate
+"$BIN_DIR/aw-gateway" --config "$config" targets --json
+```
+
+The example deletes its workspace when the session ends. The
+[owner protocol](../owner.md) describes the controller handshake,
+`owner_pty_slots`, shutdown and recovery.
+
 ## Prepare for SSH
 
 Both SSH profiles use the container bootstrap to set up the session

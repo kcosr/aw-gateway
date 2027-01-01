@@ -3,14 +3,24 @@ use super::{ContainerRunSpec, ContainerRuntime, RunRejected, apply_command_env};
 use anyhow::{Context, ensure};
 use std::process::Stdio;
 
+pub(crate) struct WorkspaceMount {
+    pub container: String,
+    pub uid: Option<u32>,
+    pub source: std::path::PathBuf,
+}
+
 impl ContainerRuntime {
     /// Ownership is exclusive across Gateway targets and runtime contexts.
     /// Unlike the status listing, this query includes every context in the
-    /// selected Podman store and omits stopped containers.
-    pub(crate) async fn potential_workspace_mounts(
-        &self,
-    ) -> anyhow::Result<Vec<super::ManagedContainer>> {
-        ensure!(self.is_podman(), "owner requires Podman");
+    /// selected engine and omits stopped containers.
+    pub(crate) async fn potential_workspace_mounts(&self) -> anyhow::Result<Vec<WorkspaceMount>> {
+        if self.kind == super::ContainerRuntimeType::Docker {
+            return self.docker_workspace_mounts().await;
+        }
+        ensure!(
+            self.is_podman(),
+            "owner requires a native Linux container engine"
+        );
         let output = self
             .async_command()
             .await?
@@ -29,17 +39,33 @@ impl ContainerRuntime {
             output.status.success(),
             "could not verify active workspace mounts"
         );
-        super::parse::parse_possible_mounts(&output.stdout)
+        Ok(super::parse::parse_possible_mounts(&output.stdout)?
+            .into_iter()
+            .filter_map(|mut c| {
+                c.labels
+                    .remove("io.aw-gateway.workspace.source")
+                    .map(|path| WorkspaceMount {
+                        container: c.name,
+                        uid: None,
+                        source: path.into(),
+                    })
+            })
+            .collect())
     }
 
     /// Create a stopped guest and return its full ID. `RunRejected` means that
-    /// Podman finished and refused. Any other error leaves the outcome unknown.
+    /// Podman finished and refused. Docker CLI errors are ambiguous since
+    /// the daemon may keep creating a guest after losing its client.
     pub(crate) async fn create_instance(&self, spec: &ContainerRunSpec) -> anyhow::Result<String> {
-        ensure!(self.is_podman(), "separate creation requires Podman");
+        ensure!(
+            self.is_podman() || self.kind == super::ContainerRuntimeType::Docker,
+            "separate creation requires Podman or Docker"
+        );
+        let runtime = if self.is_podman() { "podman" } else { "docker" };
         let args = self.run_args(spec);
         ensure!(
             args.first().is_some_and(|arg| arg == "-d"),
-            "unexpected Podman run arguments"
+            "unexpected {runtime} run arguments"
         );
         let mut command = self.async_command().await?;
         apply_command_env(&mut command, self.run_env(spec));
@@ -49,15 +75,15 @@ impl ContainerRuntime {
             .stdin(Stdio::null())
             .output()
             .await
-            .context("run podman create")?;
+            .with_context(|| format!("run {runtime} create"))?;
         if !output.status.success() {
             let message = format!(
-                "podman create failed ({}): {}",
+                "{runtime} create failed ({}): {}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
             );
             // A wrapper can report a signal as 128 plus its number.
-            if matches!(output.status.code(), Some(1..=127)) {
+            if self.is_podman() && matches!(output.status.code(), Some(1..=127)) {
                 return Err(RunRejected(message).into());
             }
             anyhow::bail!(message);
@@ -65,7 +91,7 @@ impl ContainerRuntime {
         let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         ensure!(
             id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
-            "podman create did not return a full container ID"
+            "{runtime} create did not return a full container ID"
         );
         Ok(id)
     }

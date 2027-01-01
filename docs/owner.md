@@ -1,6 +1,6 @@
 # Exclusive owner sessions
 
-[AW Gateway](../README.md) · [Documentation](README.md) · [Podman setup](guides/podman.md#prepare-an-owner-target)
+[AW Gateway](../README.md) · [Documentation](README.md) · [Podman setup](guides/podman.md#prepare-an-owner-target) · [Docker setup](guides/docker.md#prepare-an-owner-target)
 
 A local controller can keep one ephemeral container warm while a worker
 and interactive shells run side by side. The controller starts one
@@ -11,16 +11,17 @@ share the guest's CPU, memory, PID limit, filesystem and network access.
 
 ## Configure the target
 
-Start with the [owner example](../examples/podman/gateway-owner.toml).
-Choose a fresh session ID for each container. Owner targets require Linux,
-local rootless Podman, `mode = "ephemeral"`, `access.method = "runtime_exec"`,
+Start with the [rootless Podman example](../examples/podman/gateway-owner.toml)
+or the [rootful Docker example](../examples/docker/gateway-owner.toml).
+Choose a fresh session ID for each container. Both engines require a local
+Linux host, `mode = "ephemeral"`, `access.method = "runtime_exec"`,
 a root agent with its control socket, and a non-root session identity matching
 the Gateway user's UID and GID. Set `stop_when_idle` and `remove_on_stop` to
 `true`. Choose Gateway-owned `exit_container` cleanup with zero grace and
 no preserved processes.
 
 Use a trusted image that runs the matching `aw-container-agent` as PID 1.
-Gateway disables Podman init for this target. Keep the agent's entrypoint,
+Gateway disables the engine’s init wrapper. Omit `--restart` and `--rm`. Keep the agent's entrypoint,
 user and private PID namespace intact. Omit bootstrap, SSH and managed
 services. The built-in [Access Flow relay](access-flow.md) can use
 `access_flow_execution_context` and a deployment identity token. Configure
@@ -145,7 +146,10 @@ terminal ends that terminal session. Programs that create a separate
 session can survive until container removal.
 
 A workspace is exclusive across session IDs. Use one Gateway state directory
-and one local Podman store for all targets that can share a workspace.
+and one local engine under the same user for any targets that can share a
+workspace. Keep the workspace separate from other roots and additional
+bind mounts. The reservation protects the exact directory. It does not
+lock its parents, subdirectories or paths on another engine.
 Gateway checks other Gateway containers in that store before granting
 ownership, including containers that are still stopping. Stop any ordinary
 guest using the same directory first. While the reservation is active or
@@ -154,9 +158,12 @@ its files with `remove`. Gateway cannot detect independent bind mounts or
 other stores.
 
 Gateway records the creation
-before asking Podman to create the container and saves the full container
+before asking the engine to create the container and saves the full container
 ID before starting it. After a crash, the workspace stays reserved until
-cleanup of that creation is confirmed.
+cleanup of that creation is confirmed. Docker ownership binds recovery to
+the local Unix socket and Docker engine ID. If the daemon changes, restore
+the original engine and its configuration to verify removal. An empty
+inventory from a new engine cannot release the reservation.
 
 After all streams finish, write the single byte `01` to the owner's stdin
 and wait for the CLI to exit. Exit zero confirms the agent accepted a

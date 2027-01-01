@@ -523,6 +523,10 @@ async fn operation_stop(
         });
     };
     runtime.validate_stable_labels(&inspect)?;
+    if runtime.docker_owner_engine.is_some() {
+        runtime.validate_recovery_scope(&inspect)?;
+        runtime.check_owner_engine().await?;
+    }
     runtime.stop_inspected_container(&inspect).await?;
     runtime.note_explicit_stop(&inspect).await?;
     Ok(StopResult {
@@ -557,6 +561,10 @@ async fn operation_remove(
         });
     };
     runtime.validate_stable_labels(&inspect)?;
+    if runtime.docker_owner_engine.is_some() {
+        runtime.validate_recovery_scope(&inspect)?;
+        runtime.check_owner_engine().await?;
+    }
     let was_running = inspect.state.running;
     if inspect.state.running {
         runtime.stop_inspected_container(&inspect).await?;
@@ -586,6 +594,7 @@ async fn operation_remove(
         runtime.cleanup_control_socket_dir();
     }
     runtime.cleanup_published_ssh_port_state();
+    runtime.check_owner_engine().await?;
     if let Some(id) = runtime.creation_id(&inspect) {
         runtime.discard_recovery(id);
     }

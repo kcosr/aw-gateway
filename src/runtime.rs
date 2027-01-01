@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+mod docker_owner;
 #[cfg(test)]
 mod inspect_tests;
 mod instance;
@@ -2173,11 +2174,14 @@ impl ContainerRuntime {
     }
 
     fn docker_run_args(&self, spec: &ContainerRunSpec) -> Vec<String> {
+        let owner = spec
+            .labels
+            .contains_key(crate::config::CONTAINER_OWNER_PROFILES_LABEL);
         let mut args = vec![
             "-d".to_string(),
-            "--init".into(),
+            if owner { "--init=false" } else { "--init" }.into(),
             "--user".into(),
-            spec.container_user.clone(),
+            if owner { "0:0" } else { &spec.container_user }.into(),
         ];
         args.extend(spec.extra_run_args.clone());
         self.push_publish_ssh_args(&mut args, spec);
