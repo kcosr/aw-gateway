@@ -139,7 +139,14 @@ class Request:
         require(await sandbox.get_tags.aio() == self.tags, "ownership")
         # Rust enforces the original absolute startup deadline across restarts.
         await sandbox.wait_until_ready.aio(timeout=300)
+        # The command router can report ready before the status API catches up.
+        # Recheck ownership on each poll under the same controller deadline.
+        delay = 0.2
         state = await self._verified_state(sandbox, identifier)
+        while state["state"] in {"created", "scheduled", "starting"}:
+            await asyncio.sleep(delay)
+            delay = min(2, delay * 2)
+            state = await self._verified_state(sandbox, identifier)
         require(state["state"] == "ready", "not_ready")
         return state
 

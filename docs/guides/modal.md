@@ -229,10 +229,15 @@ and one root and vary the resource inputs.
 `max_lifetime` sets Modal's absolute
 [instance timeout](https://modal.com/docs/guide/sandbox-lifecycle)
 between one minute and 24 hours. Both other timeouts must be shorter.
-Startup has at most five minutes. Gateway conservatively budgets from
-the original reservation. From remaining whole seconds it reserves 30
-for cleanup and five for stream completion. It caps the command budget
-at the remainder and refuses commands with less than one second left.
+Startup has at most five minutes from the original reservation. If Modal's
+command router is ready while the sandbox status still shows `created`,
+`scheduled` or `starting`, Gateway rechecks the same sandbox within that
+deadline. Retrying `up` with the same session ID keeps the original deadline.
+
+Gateway counts `max_lifetime` from the original reservation. For each
+command it reserves 30 of the remaining whole seconds for cleanup and
+five for stream completion. It caps the command budget at the remainder
+and refuses commands with less than one second left.
 The worker timeout includes the extra five seconds. Reusing a VM never
 extends its lifetime.
 

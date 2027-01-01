@@ -43,6 +43,33 @@ fn podman_docker_and_colima_use_interactive_binary_exec_with_real_guest_code() {
 }
 
 #[test]
+fn small_files_keep_their_contents_and_timestamps_in_both_directions() {
+    let f = Fixture::new("podman");
+    let source = f.host("tree");
+    fs::create_dir(&source).unwrap();
+    let modified = UNIX_EPOCH + Duration::new(1_600_000_000, 123_456_789);
+    for i in 0..128 {
+        let path = source.join(format!("{i}.bin"));
+        fs::write(&path, vec![i as u8; i]).unwrap();
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    let remote = f.remote("tree");
+    f.cli(&["cp", "--compress", "tree", &remote]).success();
+    f.cli(&["cp", &remote, "returned"]).success();
+    for tree in [f.guest("tree"), f.host("returned")] {
+        for i in 0..128 {
+            let path = tree.join(format!("{i}.bin"));
+            assert_eq!(fs::read(&path).unwrap(), vec![i as u8; i]);
+            assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+        }
+    }
+}
+
+#[test]
 fn apple_container_obeys_host_preflight_before_the_offline_cli() {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         let version = Command::new("/usr/bin/sw_vers")

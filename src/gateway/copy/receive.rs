@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -277,11 +277,16 @@ fn decode(
                 .checked_add(Duration::from_nanos(mtime))
                 .context("unrepresentable copy timestamp")?;
             file.set_modified(modified)?;
-            file.sync_all().context("sync copy file")?;
             ensure!(
                 file.metadata()?.modified()? == modified,
                 "destination cannot preserve copy timestamp"
             );
+            // File's Drop ignores write errors reported at close. Check them
+            // before publication without forcing each staged file to disk.
+            // SAFETY: into_raw_fd transfers ownership. Close exactly once.
+            if unsafe { libc::close(file.into_raw_fd()) } != 0 {
+                return Err(io::Error::last_os_error()).context("close copy file");
+            }
         }
         entries += 1;
     }

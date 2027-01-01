@@ -41,7 +41,20 @@
   container when the selection changes. Both settings default to off.
   ([#3](https://github.com/kcosr/aw-gateway/pull/3))
 
+### Changed
+
+- Speed up [`cp`](docs/cli.md#copy-files-and-directories) for trees of
+  small files. Uploads and downloads use buffered writes and keep the
+  transfer digest and staged publication checks. Success can precede
+  the operating system's final write to disk.
+  ([#11](https://github.com/kcosr/aw-gateway/pull/11))
+
 ### Fixed
+
+- Wait for [Modal sandbox status](docs/guides/modal.md) to catch up when
+  the command router becomes ready first. This avoids a false `not_ready`
+  failure during startup. Update the Modal helper to pick up the fix.
+  ([#11](https://github.com/kcosr/aw-gateway/pull/11))
 
 - Gateway keeps [workspace cleanup](docs/http-api.md#capacity-and-shutdown)
   running after a client disconnects and allows up to 30 seconds on shutdown.
