@@ -122,6 +122,9 @@ an unsigned four-byte big-endian payload length and exactly that many bytes.
 For example, `01 00 00 00 02 61 0a` sends `a` and a line feed. Follow it
 with `03 00 00 00 00` on the echo pipe and read through its final frame.
 Keep the socket open until that frame. A socket half-close signals loss.
+Pace terminal input. A terminal with a blocked reader accepts up to 1 MiB
+of pending input or 4,096 queued input and resize frames. Exceeding either
+limit cancels that terminal. An explicit cancel bypasses queued input.
 Use terminal input (for instance byte `03` for Ctrl+C) to interrupt a
 foreground program while retaining its shell.
 

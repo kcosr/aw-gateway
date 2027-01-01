@@ -21,7 +21,7 @@ use tokio::net::{
     unix::{OwnedReadHalf, OwnedWriteHalf},
 };
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, Notify, SemaphorePermit, mpsc};
+use tokio::sync::{Mutex, Notify, Semaphore, SemaphorePermit, mpsc};
 use tokio::time::{Duration, sleep, timeout};
 
 type Master = AsyncFd<File>;
@@ -30,6 +30,8 @@ const DEADLINE: Duration = Duration::from_secs(3);
 const OUTPUT_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_INPUT: usize = 64 * 1024;
 const MAX_OUTPUT: usize = 32 * 1024;
+const PTY_INPUT_BYTES: usize = 1024 * 1024;
+const PTY_INPUT_FRAMES: usize = 4096;
 
 fn checked(n: i32) -> io::Result<i32> {
     if n < 0 {
@@ -170,11 +172,12 @@ enum Input {
     Eof,
 }
 
-async fn read_input(
+async fn read_input<'a>(
     socket: &mut OwnedReadHalf,
-    tty: bool,
-    queue: mpsc::Sender<Input>,
+    terminal: Option<&'a Semaphore>,
+    queue: mpsc::Sender<(Input, Option<SemaphorePermit<'a>>)>,
 ) -> anyhow::Result<()> {
+    let tty = terminal.is_some();
     let mut ended = false;
     loop {
         let kind = socket.read_u8().await?;
@@ -193,12 +196,23 @@ async fn read_input(
             (4, 0) => return Ok(()),
             _ => bail!("invalid stream input"),
         };
+        if let Some(budget) = terminal {
+            // Never wait for space in front of an in-band cancel. If a caller
+            // exceeds either bound, cancel this PTY instead of dropping keys.
+            let Ok(bytes) = budget.try_acquire_many(n as u32) else {
+                return Ok(());
+            };
+            if queue.try_send((message, Some(bytes))).is_err() {
+                return Ok(());
+            }
+            continue;
+        }
         // A blocked stdin may backpressure this client, but a lost caller
         // must still be noticed even while there is unread data in the socket.
         loop {
             tokio::select! {
                 permit = queue.reserve() => {
-                    permit?.send(message);
+                    permit?.send((message, None));
                     break;
                 }
                 _ = sleep(Duration::from_millis(250)) => {
@@ -233,10 +247,15 @@ async fn input(
     eof: &AtomicBool,
 ) -> anyhow::Result<()> {
     // A cancel bypasses queued input. Resize and data retain wire order.
-    let (send, mut receive) = mpsc::channel(16);
-    let read = read_input(socket, master.is_some(), send);
+    let budget = master.map(|_| Semaphore::new(PTY_INPUT_BYTES));
+    let (send, mut receive) = mpsc::channel(if master.is_some() {
+        PTY_INPUT_FRAMES
+    } else {
+        16
+    });
+    let read = read_input(socket, budget.as_ref(), send);
     let write = async {
-        while let Some(message) = receive.recv().await {
+        while let Some((message, _bytes)) = receive.recv().await {
             match message {
                 Input::Data(bytes) => {
                     if let Some(m) = master {
@@ -439,7 +458,8 @@ async fn run(
             );
         }
         if !drained {
-            timeout(OUTPUT_DEADLINE, &mut tx).await??;
+            let drain = if cancelled { DEADLINE } else { OUTPUT_DEADLINE };
+            timeout(drain, &mut tx).await??;
         }
         json!({"code":status.code(),"signal":status.signal(),"cancelled":cancelled})
     };
@@ -643,12 +663,33 @@ mod tests {
         let (mut host, done) = session("stty raw -echo; printf ready; exec sleep 30", true);
         assert_eq!(read(&mut host).await, (1, b"ready".to_vec()));
         send(&mut host, 1, &vec![b'x'; MAX_INPUT]).await;
+        for _ in 0..64 {
+            send(&mut host, 1, b"y").await;
+            send(&mut host, 2, &[0, 80, 0, 24]).await;
+        }
         send(&mut host, 4, &[]).await;
         let (tag, exit) = read(&mut host).await;
         assert_eq!(tag, 3);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&exit).unwrap(),
             json!({"code":null,"signal":9,"cancelled":true})
+        );
+        drop(host);
+        done.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn excess_terminal_input_cancels_the_blocked_pty() {
+        let (mut host, done) = session("stty raw -echo; printf ready; exec sleep 30", true);
+        assert_eq!(read(&mut host).await, (1, b"ready".to_vec()));
+        for _ in 0..=PTY_INPUT_BYTES / MAX_INPUT {
+            send(&mut host, 1, &vec![b'x'; MAX_INPUT]).await;
+        }
+        let (tag, exit) = read(&mut host).await;
+        assert_eq!(tag, 3);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&exit).unwrap()["cancelled"],
+            true
         );
         drop(host);
         done.await.unwrap().unwrap();
@@ -736,10 +777,11 @@ mod tests {
             (false, [4, 0, 0, 0, 1]),
         ] {
             let (mut client, socket) = UnixStream::pair().unwrap();
+            let budget = tty.then(|| Semaphore::new(PTY_INPUT_BYTES));
             let (tx, _rx) = mpsc::channel(1);
             client.write_all(&header).await.unwrap();
             let mut reader = socket.into_split().0;
-            let input = read_input(&mut reader, tty, tx);
+            let input = read_input(&mut reader, budget.as_ref(), tx);
             assert!(
                 timeout(Duration::from_secs(1), input)
                     .await
