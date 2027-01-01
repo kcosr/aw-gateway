@@ -4,6 +4,13 @@ mod backend;
 mod client;
 pub(super) use client::{client_admission, client_request, dispatch, is_remote, read_frame};
 mod net;
+
+#[cfg(test)]
+pub(super) async fn serve_test_listener(listener: tokio::net::TcpListener, app: axum::Router) {
+    net::serve(listener, app, None, CancellationToken::new())
+        .await
+        .unwrap();
+}
 mod output;
 mod podman;
 mod policy;
@@ -20,7 +27,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use backend::{Guest, Pin, Process};
 use output::Output;
-use policy::Settings;
+pub(super) use policy::Settings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -33,7 +40,9 @@ use store::Store;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const MAX_OPS: usize = 256;
+const SESSION_PAGE: usize = 128;
 const RECEIPT_TIME: u64 = 24 * 60 * 60;
 const MAX_OUTPUT: u64 = 1024 * 1024 * 1024;
 
@@ -86,12 +95,16 @@ struct Record {
 }
 
 impl Record {
-    fn view(&self) -> Value {
-        let deadline = if self.state == Phase::Ready {
+    fn deadline(&self) -> u64 {
+        if self.state == Phase::Ready {
             self.expires_at.min(self.idle_until)
         } else {
             self.expires_at
-        };
+        }
+    }
+
+    fn view(&self) -> Value {
+        let deadline = self.deadline();
         let discarded = match self.state {
             Phase::Closing | Phase::Terminated if self.reason.as_deref() == Some("restart") => {
                 "discarded_by_restart"
@@ -219,6 +232,7 @@ struct Registry {
 }
 
 struct Owner {
+    workspaces: super::http::Workspaces,
     cfg: GatewayConfig,
     settings: Settings,
     registry: Mutex<Registry>,
@@ -290,6 +304,7 @@ impl Owner {
             sessions.insert(key, session);
         }
         Ok(Arc::new(Self {
+            workspaces: Default::default(),
             cfg,
             settings,
             registry: Mutex::new(Registry {
@@ -432,6 +447,43 @@ impl Owner {
         }
         s.persist(store)?;
         Ok(s.record.view())
+    }
+
+    // Only active sessions are discoverable. A closed session can still be
+    // queried by its original ID while the receipt remains available.
+    fn inventory(&self, caller: &str, profile: Option<&str>, after: &str) -> Value {
+        let grants = &self.settings.callers[caller].profiles;
+        let registry = self.registry.lock().unwrap();
+        let mut live: Vec<_> = registry
+            .sessions
+            .values()
+            .map(|s| &s.record)
+            .filter(|r| {
+                r.caller == caller
+                    && r.state != Phase::Terminated
+                    && grants.contains(&r.profile)
+                    && profile.is_none_or(|p| p == r.profile)
+                    && r.session_id.as_str() > after
+            })
+            .collect();
+        live.sort_unstable_by_key(|r| &r.session_id);
+        let next = (live.len() > SESSION_PAGE).then(|| live[SESSION_PAGE - 1].session_id.as_str());
+        let sessions: Vec<_> = live
+            .iter()
+            .take(SESSION_PAGE)
+            .map(|r| {
+                json!({
+                    "session_id": r.session_id,
+                    "profile": r.profile,
+                    "backend": r.pin.backend(),
+                    "state": r.state,
+                    "deadline": r.deadline(),
+                    "cleanup_pending": r.state == Phase::Closing,
+                    "operation_id": r.operations.last().map(|op| &op.operation_id)
+                })
+            })
+            .collect();
+        json!({"sessions":sessions,"next":next})
     }
 
     fn inspect<T>(&self, key: &str, f: impl FnOnce(&Session) -> Reply<T>) -> Reply<T> {
@@ -756,24 +808,46 @@ pub(super) async fn serve(cfg: GatewayConfig) -> Result<()> {
     let owner = Owner::open(cfg, settings, &UserContext::current()?.state_dir())?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let listener = tokio::net::TcpListener::bind(owner.settings.listen).await?;
-    let tls = owner
-        .settings
-        .tls
-        .as_ref()
-        .map(|tls| (tls.cert_chain.as_path(), tls.private_key.as_path()));
-    owner.sweep(false);
     let stop = CancellationToken::new();
-    let worker = tokio::spawn(owner.clone().supervise(stop.clone()));
     let shutdown = stop.clone();
     let signal = tokio::spawn(async move {
         tokio::select! { _=term.recv()=>(), _=tokio::signal::ctrl_c()=>() }
         shutdown.cancel();
     });
-    let result = net::serve(listener, web::routes(owner.clone()), tls, stop.clone()).await;
+    let result = serve_listener(owner, listener, stop).await;
     signal.abort();
-    stop.cancel();
-    tokio::time::timeout(Duration::from_secs(30), worker)
+    result
+}
+
+async fn serve_listener(
+    owner: Arc<Owner>,
+    listener: tokio::net::TcpListener,
+    stop: CancellationToken,
+) -> Result<()> {
+    let tls = owner
+        .settings
+        .tls
+        .as_ref()
+        .map(|tls| (tls.cert_chain.as_path(), tls.private_key.as_path()));
+    let router = web::routes(owner.clone())?;
+    owner.sweep(false);
+    let worker = tokio::spawn(owner.clone().supervise(stop.clone()));
+    let serve = async {
+        let result = net::serve(listener, router, tls, stop.clone()).await;
+        stop.cancel();
+        result
+    };
+    let drain = async {
+        stop.cancelled().await;
+        tokio::time::timeout(SHUTDOWN_GRACE, async {
+            let (_, result) = tokio::join!(owner.workspaces.shutdown(), worker);
+            result
+        })
         .await
-        .context("cleanup pending, restart to finish recovery")??;
+        .context("cleanup pending, run reconcile for workspaces and restart for builds")?
+        .context("build supervisor failed")
+    };
+    let (result, cleanup) = tokio::join!(serve, drain);
+    cleanup?;
     result
 }

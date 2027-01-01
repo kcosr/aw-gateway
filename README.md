@@ -6,8 +6,8 @@ a command from the host, open a shell, or connect to a container's SSH
 server with OpenSSH, SCP, SFTP or VS Code. An optional HTTP API supports
 automation and interactive terminals.
 
-For [remote builds](docs/guides/peer-builds.md), enable the experimental
-`peer` feature on both Gateways. Upload source, start a build on the server's
+For [remote builds](docs/guides/peer-builds.md), point a local target at another
+Gateway’s [HTTP API](docs/http-api.md). Upload source, start a build on the server’s
 Podman host or an explicitly selected [Modal sandbox](docs/guides/peer-builds.md#build-on-modal)
 and collect results later. The service holds the provider credentials.
 

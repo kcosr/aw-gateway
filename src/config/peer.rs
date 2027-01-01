@@ -1,7 +1,7 @@
 //! A peer target names another Gateway's execution API. It is a client
 //! destination only: nothing runs locally for it, it inherits nothing, and no
-//! launch, default or template may refer to it. In this build the `[http]`
-//! table belongs to the peer listener, which reads and checks it itself.
+//! launch, default or template may refer to it. The HTTP listener and
+//! explicit config validation check the `[http]` table.
 use super::TlsClientTrustMode;
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -161,7 +161,7 @@ fn secret_path(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The `[http]` table exactly as written, for the peer listener alone. Shared
+/// The `[http]` table exactly as written, for listener validation. Shared
 /// validation ignores it, and no part of it is ever printed or serialized.
 #[derive(Clone, Default)]
 pub struct HttpTable(Option<toml::Value>);

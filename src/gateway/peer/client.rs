@@ -400,6 +400,49 @@ async fn launch(cfg: &GatewayConfig, args: Launch) -> Result<i32> {
         .await
 }
 
+async fn inventory(cfg: &GatewayConfig, target: &str) -> Result<Value> {
+    let peer = &cfg.targets.peers[target];
+    let mut sessions = Vec::new();
+    let mut after = String::new();
+    loop {
+        let mut path = format!("/api/v2/sessions?profile={}", peer.profile);
+        if !after.is_empty() {
+            path.push_str("&after=");
+            path.push_str(&after);
+        }
+        let request = Request::get(path).body(Body::empty())?;
+        let page = response_json(client_request(cfg, target, request).await?).await?;
+        let rows = page["sessions"]
+            .as_array()
+            .context("missing peer inventory")?;
+        ensure!(
+            rows.len() <= super::SESSION_PAGE
+                && sessions.len() + rows.len() <= super::store::MAX_IDS,
+            "invalid peer inventory size"
+        );
+        for row in rows {
+            let sid = id(row["session_id"].as_str().context("missing session ID")?)?;
+            ensure!(
+                sid > after.as_str() && row["profile"] == peer.profile,
+                "unexpected session in peer inventory"
+            );
+            after = sid.to_owned();
+            sessions.push(row.clone());
+        }
+        if page
+            .get("next")
+            .context("missing peer inventory cursor")?
+            .is_null()
+        {
+            return Ok(json!({"sessions":sessions}));
+        }
+        ensure!(
+            !rows.is_empty() && page["next"] == after,
+            "invalid peer inventory cursor"
+        );
+    }
+}
+
 // Select peers only for explicit CLI destinations. The local operation
 // resolver and SSH command parser cannot turn an action into forwarding.
 pub(in crate::gateway) async fn dispatch(
@@ -447,8 +490,14 @@ pub(in crate::gateway) async fn dispatch(
                 .await
                 .context("startup still unconfirmed, check the same session ID")??
         }
+        Command::Status(a) if a.all => {
+            ensure!(
+                a.session_id.is_none() && a.operation_id.is_none(),
+                "--all cannot select one session or operation"
+            );
+            inventory(cfg, a.target.as_deref().context("missing peer")?).await?
+        }
         Command::Status(a) => {
-            ensure!(!a.all, "a peer requires an exact session");
             let session = session(&a.target, &a.session_id)?;
             let view = session.view().await?;
             if let Some(op) = &a.operation_id {

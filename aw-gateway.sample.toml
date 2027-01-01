@@ -36,17 +36,20 @@ console = true
 # required = true
 # format = "slug"
 
-# Optional JSON HTTP API daemon. Unauthenticated listeners must stay on
-# loopback; non-loopback listeners require bearer auth.
-#
+# Optional HTTP listener. Generate the caller key and replace the digest
+# as described in docs/http-api.md. A non-loopback address requires [http.tls].
 # [http]
-# enabled = true
 # listen = "127.0.0.1:8080"
-# enabled_actions = ["status", "targets"]
+# max_sessions = 1
+# max_lifetime = "1h"
+# idle_timeout = "10m"
+# command_timeout = "10m"
 #
-# [http.auth]
-# type = "bearer"
-# token = "replace-with-a-private-random-token"
+# [http.callers.viewer]
+# token_hashes = ["<digest>"]
+# max_sessions = 1
+# workspace_targets = ["default"]
+# workspace_actions = ["targets"]
 
 # Wait for required post_start_host steps before starting agent-managed services.
 # Requires an enabled agent with its control socket and agent readiness checking.

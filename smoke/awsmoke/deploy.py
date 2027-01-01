@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 import base64
+import hashlib
 import json
 import os
 import shlex
@@ -506,14 +507,14 @@ def append_http_smoke_config(text: str, host: Host, *, http_actions: list[str] |
     return (
         text.rstrip()
         + "\n\n[http]\n"
-        + "enabled = true\n"
         + f'listen = "127.0.0.1:{host.http_port}"\n'
-        + "enabled_actions = [\n"
+        + 'max_sessions = 4\nidle_timeout = "5m"\nmax_lifetime = "1h"\ncommand_timeout = "10m"\n'
+        + '[http.callers.smoke]\nmax_sessions = 4\n'
+        + f'workspace_targets = [{json.dumps(host.target)}]\n'
+        + f'token_hashes = ["{hashlib.sha256(host.http_token.encode()).hexdigest()}"]\n'
+        + "workspace_actions = [\n"
         + action_lines
-        + "\n]\n\n"
-        + "[http.auth]\n"
-        + 'type = "bearer"\n'
-        + f"token = {json.dumps(host.http_token)}\n"
+        + "\n]\n"
     )
 
 

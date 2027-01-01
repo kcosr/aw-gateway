@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 pub(super) struct Plan {
     pub target: String,
     pub host: PathBuf,
-    #[cfg_attr(not(feature = "peer"), allow(dead_code))]
     pub(super) guest: String,
-    #[cfg_attr(not(feature = "peer"), allow(dead_code))]
     pub(super) basename: String,
     pub upload: bool,
     pub rule_files: Vec<PathBuf>,
@@ -170,7 +168,6 @@ fn guard_controller(path: &Path, cfg: &GatewayConfig, user: &UserContext) -> Res
             guard(path, ca)?;
         }
     }
-    #[cfg(feature = "peer")]
     for peer in cfg.targets.peers.values() {
         guard(path, &peer.token_file)?;
         if let Some(ca) = &peer.ca_file {

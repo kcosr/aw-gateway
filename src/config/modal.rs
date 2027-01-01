@@ -21,7 +21,6 @@ pub struct GatewayTargets {
     pub(super) modal: BTreeMap<String, ModalTarget>,
     declarations: BTreeMap<String, ModalInput>,
     /// Other Gateways this client can open sessions on. They inherit nothing.
-    #[cfg(feature = "peer")]
     pub peers: BTreeMap<String, super::PeerTarget>,
 }
 
@@ -29,7 +28,6 @@ pub struct GatewayTargets {
 pub(super) struct Inputs {
     pub(super) containers: BTreeMap<String, TargetConfigInput>,
     modal: BTreeMap<String, ModalInput>,
-    #[cfg(feature = "peer")]
     peers: BTreeMap<String, super::PeerTarget>,
 }
 
@@ -108,7 +106,6 @@ impl Inputs {
                     inputs.modal.insert(name, value);
                 }
                 // Strict and complete by itself: no template, default or context applies.
-                #[cfg(feature = "peer")]
                 Some("peer") => {
                     ensure!(
                         section == "targets",
@@ -121,10 +118,7 @@ impl Inputs {
                     value.validate(&owner)?;
                     inputs.peers.insert(name, value);
                 }
-                #[cfg(feature = "peer")]
                 _ => anyhow::bail!("{owner}.kind must be container, modal or peer"),
-                #[cfg(not(feature = "peer"))]
-                _ => anyhow::bail!("{owner}.kind must be container or modal"),
             }
         }
         Ok(inputs)
@@ -193,7 +187,6 @@ impl GatewayTargets {
             containers: targets.containers,
             declarations: targets.modal,
             modal,
-            #[cfg(feature = "peer")]
             peers: targets.peers,
         })
     }
@@ -214,11 +207,9 @@ impl Serialize for GatewayTargets {
             containers: &'a BTreeMap<String, TargetConfigInput>,
             #[serde(flatten)]
             modal: &'a BTreeMap<String, ModalInput>,
-            #[cfg(feature = "peer")]
             #[serde(flatten)]
             peers: BTreeMap<&'a str, Peer<'a>>,
         }
-        #[cfg(feature = "peer")]
         #[derive(Serialize)]
         struct Peer<'a> {
             kind: &'static str,
@@ -231,7 +222,6 @@ impl Serialize for GatewayTargets {
             &Section {
                 containers: &self.templates.containers,
                 modal: &self.templates.modal,
-                #[cfg(feature = "peer")]
                 peers: BTreeMap::new(),
             },
         )?;
@@ -240,7 +230,6 @@ impl Serialize for GatewayTargets {
             &Section {
                 containers: &self.containers,
                 modal: &self.declarations,
-                #[cfg(feature = "peer")]
                 peers: self
                     .peers
                     .iter()

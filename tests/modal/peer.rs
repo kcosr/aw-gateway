@@ -4,8 +4,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::net::TcpStream;
 
 const ALICE: &str = "credential-canary-alice";
 const BOB: &str = "credential-canary-bob";
@@ -22,19 +21,6 @@ fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// A free port below the ephemeral range, so that no outgoing connection can
-/// take it while the server restarts.
-fn free_port() -> u16 {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    (0..12_000)
-        .map(|_| {
-            let offset = std::process::id().wrapping_mul(37) + NEXT.fetch_add(1, Ordering::Relaxed);
-            20_000 + (offset % 12_000) as u16
-        })
-        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
-        .expect("no free port")
 }
 
 /// One listener, its offline provider and two callers with one session each.
@@ -353,6 +339,45 @@ fn transfer(view: &Value, name: &str) -> Vec<u8> {
         "compress":false, "filtered":false})
     .to_string();
     [&(start.len() as u32).to_be_bytes(), start.as_bytes()].concat()
+}
+
+#[test]
+fn list_sessions_is_caller_scoped_and_never_starts_a_guest() {
+    let farm = Farm::new();
+    let list = || parse(farm.cli(&["status", "farm", "--all", "--json"]).success());
+    assert_eq!(list()["sessions"], json!([]));
+    let view = farm.ready(ALICE, "one");
+    let bob = farm.ready(BOB, "two");
+    let visible = list();
+    let items = visible["sessions"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["session_id"], "one");
+    assert_eq!(items[0]["backend"], "modal");
+    assert_eq!(items[0]["deadline"], view["deadline"]);
+    assert_eq!(
+        farm.http(BOB, "GET /api/v2/sessions", "", "").1["sessions"][0]["session_id"],
+        "two"
+    );
+    assert_eq!(
+        farm.http(ALICE, "GET /api/v2/workspaces/targets", "", "").0,
+        403
+    );
+    assert_eq!(
+        farm.http(ALICE, "GET /api/v2/sessions?profile=hidden", "", "")
+            .0,
+        403
+    );
+    assert_eq!(
+        farm.http(ALICE, "GET /api/v2/sessions?after=one", "", "").1["sessions"],
+        json!([])
+    );
+    farm.cli(&["status", "farm", "--all", "--session-id", "one"])
+        .failure();
+    farm.discard(ALICE, "one", &view);
+    farm.settled(ALICE, "one", "terminated");
+    assert_eq!(list()["sessions"], json!([]));
+    farm.discard(BOB, "two", &bob);
+    farm.settled(BOB, "two", "terminated");
 }
 
 #[test]

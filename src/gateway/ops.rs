@@ -118,7 +118,6 @@ pub(super) enum GatewayOperationResult {
 pub(super) enum Origin {
     LocalCli,
     Ssh,
-    #[cfg(any(not(feature = "peer"), test))]
     Http,
 }
 
@@ -128,9 +127,15 @@ impl Origin {
         cfg: &GatewayConfig,
         target: Option<&str>,
     ) -> OperationResult<()> {
+        if self == Self::Http
+            && target.is_some_and(|name| !cfg.targets.containers.contains_key(name))
+        {
+            return Err(OperationError::disabled_action(
+                "target unavailable on this interface",
+            ));
+        }
         // The peer client is an explicit CLI path, never a local runtime
         // target or a way to forward an incoming SSH request.
-        #[cfg(feature = "peer")]
         if target.is_some_and(|name| cfg.targets.peers.contains_key(name)) {
             return Err(OperationError::disabled_action("expected a local target"));
         }
@@ -148,9 +153,10 @@ impl Origin {
         // Old container labels and live session markers may outlast a launch
         // binding. Hide launch names that have since become private.
         if self != Self::LocalCli
-            && name
-                .as_deref()
-                .is_some_and(|name| super::is_modal_launch(cfg, name))
+            && name.as_deref().is_some_and(|name| {
+                super::is_modal_launch(cfg, name)
+                    || (self == Self::Http && !cfg.launches.contains_key(name))
+            })
         {
             *name = None;
         }
@@ -614,7 +620,10 @@ async fn operation_status_all(
         Err(error) => return Err(error),
     };
     if origin != Origin::LocalCli {
-        containers.retain(|entry| !cfg.modal_targets().contains_key(&entry.target));
+        containers.retain(|entry| {
+            !cfg.modal_targets().contains_key(&entry.target)
+                && (origin != Origin::Http || cfg.targets.containers.contains_key(&entry.target))
+        });
         for entry in &mut containers {
             origin.filter_launch(cfg, &mut entry.launch);
         }

@@ -113,24 +113,19 @@ async fn serve() -> Result<()> {
     );
     let address = settings.listen;
     let owner = Owner::open(cfg, settings, &UserContext::current()?.state_dir())?;
-    owner.sweep(false);
     let listener = tokio::net::TcpListener::bind(address).await?;
     let stop = CancellationToken::new();
-    let worker = tokio::spawn(owner.clone().supervise(stop.clone()));
     let addr = listener.local_addr()?.to_string();
     let file = PathBuf::from(std::env::var("PEER_ADDR_FILE")?);
     std::fs::write(file.with_extension("tmp"), addr)?;
     std::fs::rename(file.with_extension("tmp"), file)?;
-    axum::serve(listener, web::routes(owner))
-        .with_graceful_shutdown(async {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-            term.recv().await;
-        })
-        .await?;
-    stop.cancel();
-    tokio::time::timeout(Duration::from_secs(20), worker).await??;
-    Ok(())
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let signal = stop.clone();
+    tokio::spawn(async move {
+        term.recv().await;
+        signal.cancel();
+    });
+    serve_listener(owner, listener, stop).await
 }
 
 fn busy(id: &str) -> Session {
@@ -197,4 +192,187 @@ fn result_save_failure_never_acknowledges_an_upload() {
     assert_eq!(view["operations"][0]["status"], "unknown");
     assert!(view["operations"][0].get("ack").is_none());
     assert!(view["operations"][0]["exit_code"].is_null());
+}
+
+fn unified_listener(root: &Path) -> Arc<Owner> {
+    let runtime = root.join("runtime");
+    let user = UserContext::current().unwrap();
+    let row = |name: &str| {
+        json!({
+            "Names": [name], "Image": format!("ubuntu/{name}"), "State": "running",
+            "Labels": {
+                "io.aw-gateway.gateway":"true", "io.aw-gateway.user":user.user,
+                "io.aw-gateway.uid":user.uid.to_string(), "io.aw-gateway.target":name,
+                "io.aw-gateway.container_id":name
+            }
+        })
+    };
+    let rows = json!([row("shared"), row("private")]);
+    crate::test_support::write_executable_fixture(
+        &runtime,
+        format!("#!/bin/sh\n[ \"$1\" = ps ] || exit 2\ncat <<'JSON'\n{rows}\nJSON\n"),
+    );
+    let path = root.join("gateway.toml");
+    let digest = |s: &str| {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(s.as_bytes()))
+    };
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+schema_version = "1"
+default_target = "private"
+[runtime]
+type = "podman"
+program = {runtime:?}
+[targets.private]
+image = "ubuntu/private"
+mode = "fixed"
+name = "private"
+[targets.shared]
+image = "ubuntu/shared"
+mode = "fixed"
+name = "shared"
+[launches.public]
+target = "shared"
+command = ["show"]
+[launches.secret]
+target = "private"
+command = ["hide"]
+[http]
+listen = "127.0.0.1:0"
+max_sessions = 1
+max_lifetime = "1h"
+idle_timeout = "30m"
+command_timeout = "1h"
+[http.callers.viewer]
+token_hashes = ["{}"]
+max_sessions = 1
+workspace_actions = ["targets","launches","launch-show","status"]
+workspace_targets = ["shared"]
+[http.callers.sibling]
+token_hashes = ["{}"]
+max_sessions = 1
+workspace_actions = ["targets"]
+workspace_targets = ["private"]
+"#,
+            digest("viewer-key"),
+            digest("second-key")
+        ),
+    )
+    .unwrap();
+    let cfg = GatewayConfig::load(&path).unwrap();
+    let server = settings(&cfg).unwrap().unwrap();
+    Owner::open(cfg, server, root).unwrap()
+}
+
+#[tokio::test]
+async fn workspace_actions_and_discovery_share_one_per_caller_policy() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let dir = tempdir().unwrap();
+    let app = web::routes(unified_listener(dir.path())).unwrap();
+    let request = |method: &str, path: &str, keys: &[&str]| {
+        let mut req = Request::builder().method(method).uri(path);
+        for key in keys {
+            req = req.header("Authorization", format!("Bearer {key}"));
+        }
+        let response = app.clone().oneshot(req.body(Body::empty()).unwrap());
+        async move {
+            let response = response.await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+            let body = String::from_utf8(bytes.to_vec()).unwrap();
+            (status, body)
+        }
+    };
+    let view = &["viewer-key"];
+    let targets = "/api/v2/workspaces/targets";
+    for keys in [&[][..], &["unknown"], &["viewer-key", "viewer-key"]] {
+        assert_eq!(request("GET", targets, keys).await.0, 401);
+    }
+    for path in [targets, "/api/v2/workspaces/launches", "/api/v2/profiles"] {
+        let (status, body) = request("GET", path, view).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("shared") || body.contains("public"), "{body}");
+        assert!(
+            !body.contains("private") && !body.contains("secret"),
+            "{body}"
+        );
+    }
+    let (_, listed) = request("GET", targets, view).await;
+    let targets_json: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(targets_json["data"][0]["target"], "shared");
+    assert_eq!(targets_json["data"][0]["default"], true);
+    let (code, inventory) = request("GET", "/api/v2/workspaces/status/all", view).await;
+    assert_eq!(code, 200, "{inventory}");
+    assert!(!inventory.contains("private"), "{inventory}");
+    let entries: Value = serde_json::from_str(&inventory).unwrap();
+    assert_eq!(entries["data"].as_array().unwrap().len(), 1);
+    assert_eq!(entries["data"][0]["target"], "shared");
+    let (_, other) = request("GET", targets, &["second-key"]).await;
+    assert!(other.contains("private") && !other.contains("shared"));
+    assert_eq!(
+        request("GET", "/api/v2/workspaces/launches/secret", view)
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        request("GET", "/api/v2/workspaces/status?target=private", view)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(request("POST", "/api/v2/workspaces/run", view).await.0, 403);
+    assert_eq!(request("GET", "/api/v1/targets", view).await.0, 404);
+}
+
+#[test]
+fn session_pages_resume_after_the_last_visible_id_even_if_it_closed() {
+    let root = tempdir().unwrap();
+    let mut owner = unified_listener(root.path());
+    let listener = Arc::get_mut(&mut owner).unwrap();
+    listener
+        .settings
+        .callers
+        .get_mut("viewer")
+        .unwrap()
+        .profiles
+        .push("build".into());
+    let mut registry = listener.registry.lock().unwrap();
+    for i in 0..=SESSION_PAGE {
+        let sid = format!("job-{i:04}");
+        let mut record = sample(&sid);
+        record.caller = "viewer".into();
+        registry
+            .sessions
+            .insert(store::key("viewer", &sid), Session::new(record));
+    }
+    drop(registry);
+    let first = owner.inventory("viewer", Some("build"), "");
+    let after = first["next"].as_str().unwrap();
+    assert_eq!(first["sessions"].as_array().unwrap().len(), SESSION_PAGE);
+    assert_eq!(first["sessions"][SESSION_PAGE - 1]["session_id"], after);
+    owner
+        .registry
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut(&store::key("viewer", after))
+        .unwrap()
+        .record
+        .state = Phase::Terminated;
+    let second = owner.inventory("viewer", Some("build"), after);
+    assert_eq!(second["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        second["sessions"][0]["session_id"],
+        format!("job-{SESSION_PAGE:04}")
+    );
+    assert!(second["next"].is_null());
+    assert!(owner.inventory("viewer", None, "")["next"].is_null());
 }

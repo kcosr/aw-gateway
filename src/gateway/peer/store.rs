@@ -10,7 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const MAX_RECORD: u64 = 256 * 1024;
-const MAX_IDS: usize = 100_000;
+pub(super) const MAX_IDS: usize = 100_000;
 
 pub(super) fn key(caller: &str, session: &str) -> String {
     format!("{:x}", Sha256::digest(format!("{caller}\0{session}")))

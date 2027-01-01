@@ -60,7 +60,6 @@ impl Runtime {
             .with_file_name(format!("{key:x}.workspace"))
     }
 
-    #[cfg(feature = "peer")]
     pub(super) fn hold_workspace(&self) -> anyhow::Result<FileLock> {
         hold_session_lock(&self.workspace_lock_path())
     }

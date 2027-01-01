@@ -99,6 +99,8 @@ fn internal_operation_failed(error: impl fmt::Display, event: &'static str) -> H
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ErrorCode {
+    Capacity,
+    Unavailable,
     Unauthorized,
     DisabledAction,
     NotFound,
@@ -113,6 +115,8 @@ pub(super) enum ErrorCode {
 impl ErrorCode {
     pub(super) fn as_str(self) -> &'static str {
         match self {
+            Self::Capacity => "capacity",
+            Self::Unavailable => "unavailable",
             Self::Unauthorized => "unauthorized",
             Self::DisabledAction => "disabled_action",
             Self::NotFound => "not_found",
@@ -140,6 +144,14 @@ impl HttpError {
             code,
             message: message.into(),
         }
+    }
+
+    pub(super) fn unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Unavailable,
+            "listener is shutting down",
+        )
     }
 
     pub(super) fn unauthorized(message: impl Into<String>) -> Self {
@@ -181,10 +193,8 @@ impl IntoResponse for HttpError {
             self.status,
             Json(json!({
                 "ok": false,
-                "error": {
-                    "code": self.code.as_str(),
-                    "message": self.message,
-                },
+                "error": self.code.as_str(),
+                "message": self.message,
             })),
         )
             .into_response()

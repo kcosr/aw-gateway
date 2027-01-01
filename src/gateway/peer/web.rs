@@ -93,9 +93,10 @@ pub(super) fn key(caller: &str, id: &str) -> Reply<String> {
     Ok(store::key(caller, id))
 }
 
-pub(super) fn routes(owner: Arc<Owner>) -> Router {
+pub(super) fn routes(owner: Arc<Owner>) -> anyhow::Result<Router> {
     let api = Router::new()
         .route("/profiles", get(profiles))
+        .route("/sessions", get(inventory))
         .route(
             "/sessions/{sid}",
             axum::routing::put(create).get(status).delete(stop),
@@ -106,10 +107,14 @@ pub(super) fn routes(owner: Arc<Owner>) -> Router {
         .route("/sessions/{sid}/operations/{oid}", get(operation))
         .route("/sessions/{sid}/operations/{oid}/output", get(output))
         .route("/sessions/{sid}/operations/{oid}/cancel", post(cancel))
+        .with_state(owner.clone())
         .layer(DefaultBodyLimit::max(64 * 1024))
+        // Workspace JSON keeps Axum's 2 MiB limit. Build uploads stream separately.
+        .merge(owner.workspaces.routes(&owner.cfg, &owner.settings)?)
+        .fallback(|| async { Error::Missing.into_response() })
         .layer(middleware::from_fn_with_state(owner.clone(), authorize))
-        .with_state(owner);
-    Router::new().nest("/api/v2", api)
+        .merge(owner.workspaces.terminals());
+    Ok(Router::new().nest("/api/v2", api))
 }
 
 async fn profiles(State(owner): Service, Extension(caller): Caller) -> Reply<Json<Value>> {
@@ -141,11 +146,16 @@ async fn profiles(State(owner): Service, Extension(caller): Caller) -> Reply<Jso
         }
         out.insert(name.clone(), description);
     }
-    Ok(Json(
-        json!({"profiles":out,"max_sessions":settings.callers[&caller].max_sessions,
-        "max_lifetime_seconds":settings.max_lifetime.as_secs(),"idle_timeout_seconds":settings.idle_timeout.as_secs(),
-        "command_timeout_seconds":settings.command_timeout.as_secs()}),
-    ))
+    let grant = &settings.callers[&caller];
+    Ok(Json(json!({
+        "profiles": out,
+        "max_sessions": grant.max_sessions,
+        "workspace_targets": grant.workspace_targets,
+        "workspace_actions": grant.workspace_actions,
+        "max_lifetime_seconds": settings.max_lifetime.as_secs(),
+        "idle_timeout_seconds": settings.idle_timeout.as_secs(),
+        "command_timeout_seconds": settings.command_timeout.as_secs()
+    })))
 }
 
 pub(super) async fn control<T: Send + 'static>(
@@ -181,6 +191,36 @@ async fn create(
         },
         Json(view),
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inventory {
+    profile: Option<String>,
+    after: Option<String>,
+}
+
+async fn inventory(
+    State(owner): Service,
+    Extension(caller): Caller,
+    Query(query): Query<Inventory>,
+) -> Reply<Json<Value>> {
+    if let Some(after) = &query.after {
+        identifier(after)?;
+    }
+    if let Some(profile) = &query.profile
+        && !owner.settings.callers[&caller].profiles.contains(profile)
+    {
+        return Err(Error::Denied);
+    }
+    control(move || {
+        Ok(Json(owner.inventory(
+            &caller,
+            query.profile.as_deref(),
+            query.after.as_deref().unwrap_or_default(),
+        )))
+    })
+    .await
 }
 
 async fn status(

@@ -1,3 +1,5 @@
+//! Workspace operations use the same typed commands and runtime as CLI and SSH.
+//! Caller authentication and transport belong to the single HTTP listener.
 use super::ops::{
     CanonicalLaunchVarValue, GatewayOperation, GatewayOperationResult, LaunchPassthroughArgs,
     OperationExecutionOptions, OperationMode, Origin, OutputSelection, SuppliedLaunchVars,
@@ -11,14 +13,14 @@ use crate::config::GatewayConfig;
 use crate::context::{RuntimeContext, deserialize_context_object};
 use crate::gateway::ops::ExecutionOutcome;
 use crate::runtime::{ContainerPtySession, ContainerPtySize};
-use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Json, middleware};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,17 +28,14 @@ use std::fmt;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-mod auth;
 mod output_projection;
 mod response;
 
 use crate::secret::constant_time_eq;
-use auth::{authorize, authorize_action};
 use output_projection::{OutputFormat, OutputFormats};
 use response::{
     ErrorCode, HttpError, execution_response, internal_operation_error_response,
@@ -52,235 +51,198 @@ const MAX_TERMINAL_ROWS: u16 = 300;
 const MAX_WS_TEXT_BYTES: usize = 64 * 1024;
 const MAX_WS_BINARY_BYTES: usize = 256 * 1024;
 const PTY_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
-const PTY_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const WAIT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
-const WAIT_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+// A wait must leave room for status, stop and cancel on the shared listener.
+// An upgraded WebSocket lives beyond the listener's HTTP connection permit.
+#[derive(Clone, Default)]
+pub(super) struct Workspaces {
+    closing: CancellationToken,
+    cancel_waits: CancellationToken,
+    executions: Slots<32>,
+    metadata: Slots<64>,
+    sockets: Slots<64>,
+    terminals: Slots<64>,
+    leases: Arc<Mutex<BTreeMap<String, PreparedPtyLease>>>,
+}
 
 #[derive(Clone)]
-pub(super) struct AppState {
-    config: Arc<GatewayConfig>,
-    pty_leases: Arc<PtyLeaseManager>,
-    pty_shutdown: PtyShutdown,
-    wait_shutdown: WaitShutdown,
-}
+struct Slots<const N: u32>(Arc<Semaphore>);
 
-pub(super) async fn serve(cfg: GatewayConfig) -> anyhow::Result<()> {
-    if !cfg.http.enabled {
-        anyhow::bail!("http listener is disabled in config");
+impl<const N: u32> Default for Slots<N> {
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(N as usize)))
     }
-    let addr = cfg.http.listen_addr()?;
-    let pty_leases = Arc::new(PtyLeaseManager::default());
-    let pty_shutdown = PtyShutdown::default();
-    let wait_shutdown = WaitShutdown::default();
-    let app = router(AppState {
-        config: Arc::new(cfg),
-        pty_leases: pty_leases.clone(),
-        pty_shutdown: pty_shutdown.clone(),
-        wait_shutdown: wait_shutdown.clone(),
-    });
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(listen = %addr, "http listener started");
-    let shutdown_leases = pty_leases.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            tracing::info!("http shutdown signal received; giving active wait operations grace");
-            wait_shutdown
-                .cancel_active_after_grace(WAIT_SHUTDOWN_GRACE, WAIT_SHUTDOWN_WAIT_TIMEOUT)
-                .await;
-            tracing::info!("http shutdown signal received; canceling active pty sessions");
-            pty_shutdown
-                .cancel_active_and_wait(PTY_SHUTDOWN_WAIT_TIMEOUT)
-                .await;
-            tracing::info!("http shutdown canceling prepared pty leases");
-            shutdown_leases.cancel_all().await;
-            tracing::info!("http shutdown pty cancellation complete");
-        })
-        .await?;
-    Ok(())
 }
 
-fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/api/v1/status", get(status))
-        .route("/api/v1/status/all", get(status_all))
-        .route("/api/v1/targets", get(targets))
-        .route("/api/v1/up", post(up))
-        .route("/api/v1/stop", post(stop))
-        .route("/api/v1/remove", post(remove))
-        .route("/api/v1/launches", get(launches))
-        .route("/api/v1/launches/{name}", get(launch_show))
-        .route("/api/v1/launches/{name}/run", post(launch_run))
-        .route("/api/v1/run", post(run))
-        .route("/api/v1/pty/{pty_id}", get(pty_attach))
-        .fallback(not_found)
-        .with_state(state)
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            let _ = signal.recv().await;
+impl<const N: u32> Slots<N> {
+    fn acquire(&self, closing: &CancellationToken) -> Result<OwnedSemaphorePermit, HttpError> {
+        // Check after attempting admission. Either shutdown sees our permit or
+        // we see shutdown, even when the drain has claimed the available slots.
+        let permit = self.0.clone().try_acquire_owned();
+        if closing.is_cancelled() {
+            return Err(HttpError::unavailable());
         }
-    };
+        permit.map_err(|_| {
+            HttpError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::Capacity,
+                "workspace operation limit reached",
+            )
+        })
+    }
 
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    async fn drain(&self) {
+        let _ = self.0.acquire_many(N).await;
+    }
 
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+    // Keep cleanup alive even if the HTTP client leaves during a runtime call.
+    async fn run(
+        &self,
+        closing: &CancellationToken,
+        task: impl Future<Output = Response> + Send + 'static,
+    ) -> Response {
+        let permit = match self.acquire(closing) {
+            Ok(permit) => permit,
+            Err(error) => return error.into_response(),
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            task.await
+        })
+        .await
+        .unwrap_or_else(|err| internal_operation_error_response(err, "workspace operation failed"))
     }
 }
 
-#[derive(Default)]
-struct PtyLeaseManager {
-    leases: Mutex<BTreeMap<String, PreparedPtyLease>>,
+#[derive(Clone)]
+struct AppState {
+    config: Arc<GatewayConfig>,
+    actions: Arc<[String]>,
+    workspaces: Workspaces,
+}
+
+impl AppState {
+    // A service caller's default comes from its grant, never the account's
+    // saved CLI selection (which can change while serving).
+    fn target(&self, target: Option<String>) -> Option<String> {
+        target.or_else(|| self.config.default_target().map(str::to_owned))
+    }
+
+    fn allow(&self, action: &str) -> Result<(), super::ops::OperationError> {
+        if self.actions.iter().any(|a| a == action) {
+            return Ok(());
+        }
+        Err(super::ops::OperationError::disabled_action(format!(
+            "http action {action:?} is disabled"
+        )))
+    }
+}
+
+impl Workspaces {
+    // Filter before dispatch, including implicit selection, launch lookup and PTY preparation.
+    // Never let an authenticated profile imply direct access to its underlying target.
+    pub(super) fn routes(
+        &self,
+        cfg: &GatewayConfig,
+        settings: &super::peer::Settings,
+    ) -> anyhow::Result<Router> {
+        let mut grants = BTreeMap::new();
+        for (name, caller) in &settings.callers {
+            let Some(first) = caller.workspace_targets.first() else {
+                continue;
+            };
+            let mut scoped = cfg.clone();
+            for launch in cfg.launches.keys() {
+                if !caller
+                    .workspace_targets
+                    .contains(&cfg.effective_launch(launch)?.target)
+                {
+                    scoped.launches.remove(launch);
+                }
+            }
+            scoped
+                .targets
+                .containers
+                .retain(|t, _| caller.workspace_targets.contains(t));
+            if !scoped
+                .default_target()
+                .is_some_and(|t| scoped.targets.containers.contains_key(t))
+            {
+                scoped.default_target = Some(first.clone());
+            }
+            grants.insert(
+                name.clone(),
+                AppState {
+                    config: Arc::new(scoped),
+                    actions: caller.workspace_actions.clone().into(),
+                    workspaces: self.clone(),
+                },
+            );
+        }
+        let grants = Arc::new(grants);
+        Ok(workspace_actions().route_layer(middleware::from_fn(
+            move |Extension(caller): Extension<String>,
+                  mut req: axum::extract::Request,
+                  next: middleware::Next| {
+                let grant = grants.get(&caller).cloned();
+                async move {
+                    let Some(state) = grant else {
+                        return operation_error_response(
+                            super::ops::OperationError::disabled_action(
+                                "workspace access is disabled",
+                            ),
+                        );
+                    };
+                    req.extensions_mut().insert(state);
+                    next.run(req).await
+                }
+            },
+        )))
+    }
+
+    // Each connection must present the single-use ticket in its first frame.
+    pub(super) fn terminals(&self) -> Router {
+        Router::new()
+            .route("/workspaces/pty/{pty_id}", get(pty_attach))
+            .with_state(self.clone())
+    }
+
+    pub(super) async fn shutdown(&self) {
+        self.closing.cancel();
+        tokio::join!(
+            async {
+                let _ = tokio::time::timeout(WAIT_SHUTDOWN_GRACE, self.executions.drain()).await;
+                self.cancel_waits.cancel();
+                self.executions.drain().await;
+            },
+            self.metadata.drain(),
+            self.sockets.drain(),
+            self.cancel_all(),
+            self.terminals.drain(),
+        );
+    }
+}
+
+fn workspace_actions() -> Router {
+    Router::new()
+        .route("/workspaces/status", get(status))
+        .route("/workspaces/status/all", get(status_all))
+        .route("/workspaces/targets", get(targets))
+        .route("/workspaces/up", post(up))
+        .route("/workspaces/stop", post(stop))
+        .route("/workspaces/remove", post(remove))
+        .route("/workspaces/launches", get(launches))
+        .route("/workspaces/launches/{name}", get(launch_show))
+        .route("/workspaces/launches/{name}/run", post(launch_run))
+        .route("/workspaces/run", post(run))
 }
 
 struct PreparedPtyLease {
     attach_token: String,
     terminal: ContainerPtySize,
     execution: PreparedExecution,
-}
-
-#[derive(Clone)]
-struct PtyShutdown {
-    sender: watch::Sender<bool>,
-    active: Arc<AtomicUsize>,
-}
-
-impl Default for PtyShutdown {
-    fn default() -> Self {
-        let (sender, _) = watch::channel(false);
-        Self {
-            sender,
-            active: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-}
-
-impl PtyShutdown {
-    fn subscribe(&self) -> watch::Receiver<bool> {
-        self.sender.subscribe()
-    }
-
-    fn track_active(&self) -> ActivePtySession {
-        self.active.fetch_add(1, Ordering::Relaxed);
-        ActivePtySession {
-            active: self.active.clone(),
-        }
-    }
-
-    async fn cancel_active_and_wait(&self, timeout: Duration) {
-        tracing::info!("broadcasting pty shutdown");
-        let _ = self.sender.send(true);
-        let deadline = tokio::time::Instant::now() + timeout;
-        while self.active.load(Ordering::Relaxed) > 0 {
-            if tokio::time::Instant::now() >= deadline {
-                tracing::warn!(
-                    active = self.active.load(Ordering::Relaxed),
-                    "timed out waiting for active pty sessions to finish"
-                );
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-}
-
-struct ActivePtySession {
-    active: Arc<AtomicUsize>,
-}
-
-impl Drop for ActivePtySession {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-#[derive(Clone)]
-struct WaitShutdown {
-    token: CancellationToken,
-    active: Arc<AtomicUsize>,
-}
-
-impl Default for WaitShutdown {
-    fn default() -> Self {
-        Self {
-            token: CancellationToken::new(),
-            active: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-}
-
-impl WaitShutdown {
-    fn register(&self) -> (CancellationToken, ActiveWaitOperation) {
-        self.active.fetch_add(1, Ordering::Relaxed);
-        (
-            self.token.child_token(),
-            ActiveWaitOperation {
-                active: self.active.clone(),
-            },
-        )
-    }
-
-    async fn cancel_active_after_grace(&self, grace: Duration, wait_timeout: Duration) {
-        let grace_deadline = tokio::time::Instant::now() + grace;
-        while self.active.load(Ordering::Relaxed) > 0 {
-            if tokio::time::Instant::now() >= grace_deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        if self.active.load(Ordering::Relaxed) == 0 {
-            return;
-        }
-
-        tracing::info!(
-            active = self.active.load(Ordering::Relaxed),
-            "canceling active http wait operations after shutdown grace"
-        );
-        self.token.cancel();
-        let wait_deadline = tokio::time::Instant::now() + wait_timeout;
-        while self.active.load(Ordering::Relaxed) > 0 {
-            if tokio::time::Instant::now() >= wait_deadline {
-                tracing::warn!(
-                    active = self.active.load(Ordering::Relaxed),
-                    "timed out waiting for active http wait operations to finish"
-                );
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-}
-
-struct ActiveWaitOperation {
-    active: Arc<AtomicUsize>,
-}
-
-impl Drop for ActiveWaitOperation {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-struct OperationCancelGuard {
-    token: CancellationToken,
-}
-
-impl Drop for OperationCancelGuard {
-    fn drop(&mut self) {
-        self.token.cancel();
-    }
+    _permit: OwnedSemaphorePermit,
 }
 
 #[derive(Serialize)]
@@ -294,36 +256,67 @@ struct PtyLeaseCreated {
     attach_url: String,
 }
 
-impl PtyLeaseManager {
-    async fn insert(
-        self: &Arc<Self>,
-        execution: PreparedExecution,
+impl Workspaces {
+    async fn prepare_pty(
+        &self,
         terminal: ContainerPtySize,
-    ) -> anyhow::Result<PtyLeaseCreated> {
-        let pty_id = format!("pty_{}", super::token::random_hex_token()?);
-        let attach_token = format!("awpt_{}", super::token::random_hex_token()?);
+        prepare: impl Future<Output = super::ops::OperationResult<PreparedExecution>>,
+    ) -> Response {
+        let permit = match self.terminals.acquire(&self.closing) {
+            Ok(permit) => permit,
+            Err(err) => return err.into_response(),
+        };
+        let ids = super::token::random_hex_token().and_then(|id| {
+            Ok((
+                format!("pty_{id}"),
+                format!("awpt_{}", super::token::random_hex_token()?),
+            ))
+        });
+        let (pty_id, attach_token) = match ids {
+            Ok(ids) => ids,
+            Err(err) => return internal_operation_error_response(err, "PTY lease creation failed"),
+        };
+        let execution = match prepare.await {
+            Ok(execution) => execution,
+            Err(err) => return operation_error_response(err),
+        };
         let session_id = execution.ready().session_id.clone();
         let lease = PreparedPtyLease {
             attach_token: attach_token.clone(),
             terminal,
             execution,
+            _permit: permit,
         };
-        self.leases.lock().await.insert(pty_id.clone(), lease);
+        let mut leases = self.leases.lock().await;
+        // The runtime may finish preparing the shell after cancel_all drained the map.
+        if self.closing.is_cancelled() {
+            drop(leases);
+            cancel_lease(lease).await;
+            return HttpError::unavailable().into_response();
+        }
+        leases.insert(pty_id.clone(), lease);
+        drop(leases);
         let manager = self.clone();
         let expiry_id = pty_id.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(PTY_ATTACH_LEASE_TTL).await;
-            manager.expire(&expiry_id).await;
+            tokio::select! {
+                _ = manager.closing.cancelled() => (),
+                _ = tokio::time::sleep(PTY_ATTACH_LEASE_TTL) => manager.expire(&expiry_id).await,
+            }
         });
-        Ok(PtyLeaseCreated {
-            ok: true,
-            mode: "pty",
-            status: "prepared",
-            pty_id: pty_id.clone(),
-            attach_token,
-            session_id,
-            attach_url: format!("/api/v1/pty/{pty_id}"),
-        })
+        (
+            StatusCode::CREATED,
+            Json(PtyLeaseCreated {
+                ok: true,
+                mode: "pty",
+                status: "prepared",
+                pty_id: pty_id.clone(),
+                attach_token,
+                session_id,
+                attach_url: format!("/api/v2/workspaces/pty/{pty_id}"),
+            }),
+        )
+            .into_response()
     }
 
     async fn contains(&self, pty_id: &str) -> bool {
@@ -341,12 +334,7 @@ impl PtyLeaseManager {
     async fn expire(&self, pty_id: &str) {
         let lease = self.leases.lock().await.remove(pty_id);
         if let Some(lease) = lease {
-            finish_pty_lease(
-                lease,
-                Ok(ExecutionOutcome::new(130)),
-                SessionOutcome::Canceled,
-            )
-            .await;
+            cancel_lease(lease).await;
         }
     }
 
@@ -355,15 +343,17 @@ impl PtyLeaseManager {
             let mut guard = self.leases.lock().await;
             std::mem::take(&mut *guard)
         };
-        for (_, lease) in leases {
-            finish_pty_lease(
-                lease,
-                Ok(ExecutionOutcome::new(130)),
-                SessionOutcome::Canceled,
-            )
-            .await;
-        }
+        futures_util::future::join_all(leases.into_values().map(cancel_lease)).await;
     }
+}
+
+async fn cancel_lease(lease: PreparedPtyLease) {
+    finish_pty_lease(
+        lease,
+        Ok(ExecutionOutcome::new(130)),
+        SessionOutcome::Canceled,
+    )
+    .await;
 }
 
 async fn finish_pty_lease(
@@ -376,16 +366,12 @@ async fn finish_pty_lease(
     }
 }
 
-async fn status(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-) -> Response {
-    handle_metadata(state, headers, "status", || {
+async fn status(Extension(state): Extension<AppState>, RawQuery(query): RawQuery) -> Response {
+    handle_metadata(&state, "status", || {
         let query = parse_status_query(query.as_deref())?;
         Ok((
             GatewayOperation::Status {
-                target: query.target,
+                target: state.target(query.target),
                 session_id: query.session_id,
             },
             query.context,
@@ -394,12 +380,8 @@ async fn status(
     .await
 }
 
-async fn status_all(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-) -> Response {
-    handle_metadata(state, headers, "status", || {
+async fn status_all(Extension(state): Extension<AppState>, RawQuery(query): RawQuery) -> Response {
+    handle_metadata(&state, "status", || {
         let query = parse_status_query(query.as_deref())?;
         if query.target.is_some() || query.session_id.is_some() {
             return Err(HttpError::invalid_request(
@@ -411,19 +393,19 @@ async fn status_all(
     .await
 }
 
-async fn targets(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    handle_metadata(state, headers, "targets", || {
+async fn targets(Extension(state): Extension<AppState>) -> Response {
+    handle_metadata(&state, "targets", || {
         Ok((GatewayOperation::Targets, RuntimeContext::empty()))
     })
     .await
 }
 
-async fn up(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    handle_metadata(state, headers, "up", || {
+async fn up(Extension(state): Extension<AppState>, body: Bytes) -> Response {
+    handle_metadata(&state, "up", || {
         let request: UpRequest = parse_body(&body, ErrorCode::InvalidRequest)?;
         Ok((
             GatewayOperation::Up {
-                target: request.target,
+                target: state.target(request.target),
                 session_id: request.session_id,
                 vars: Default::default(),
             },
@@ -433,12 +415,12 @@ async fn up(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> R
     .await
 }
 
-async fn stop(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    handle_metadata(state, headers, "stop", || {
+async fn stop(Extension(state): Extension<AppState>, body: Bytes) -> Response {
+    handle_metadata(&state, "stop", || {
         let request: LifecycleRequest = parse_body(&body, ErrorCode::InvalidRequest)?;
         Ok((
             GatewayOperation::Stop {
-                target: request.target,
+                target: state.target(request.target),
                 session_id: request.session_id,
             },
             request.context.unwrap_or_default(),
@@ -447,12 +429,12 @@ async fn stop(State(state): State<AppState>, headers: HeaderMap, body: Bytes) ->
     .await
 }
 
-async fn remove(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    handle_metadata(state, headers, "remove", || {
+async fn remove(Extension(state): Extension<AppState>, body: Bytes) -> Response {
+    handle_metadata(&state, "remove", || {
         let request: LifecycleRequest = parse_body(&body, ErrorCode::InvalidRequest)?;
         Ok((
             GatewayOperation::Remove {
-                target: request.target,
+                target: state.target(request.target),
                 session_id: request.session_id,
             },
             request.context.unwrap_or_default(),
@@ -461,19 +443,15 @@ async fn remove(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
     .await
 }
 
-async fn launches(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    handle_metadata(state, headers, "launches", || {
+async fn launches(Extension(state): Extension<AppState>) -> Response {
+    handle_metadata(&state, "launches", || {
         Ok((GatewayOperation::Launches, RuntimeContext::empty()))
     })
     .await
 }
 
-async fn launch_show(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Response {
-    handle_metadata(state, headers, "launch-show", || {
+async fn launch_show(Extension(state): Extension<AppState>, Path(name): Path<String>) -> Response {
+    handle_metadata(&state, "launch-show", || {
         Ok((
             GatewayOperation::LaunchShow { name },
             RuntimeContext::empty(),
@@ -483,21 +461,24 @@ async fn launch_show(
 }
 
 async fn launch_run(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(state): Extension<AppState>,
     Path(name): Path<String>,
     body: Bytes,
 ) -> Response {
-    let request: LaunchRunRequest = match authorize_action(&state, &headers, "launch").await {
+    let request: LaunchRunRequest = match state.allow("launch") {
         Ok(()) => match parse_body(&body, ErrorCode::InvalidLaunchVar) {
             Ok(request) => request,
             Err(err) => return err.into_response(),
         },
-        Err(err) => return err.into_response(),
+        Err(err) => return operation_error_response(err),
     };
     let context = request.context.clone().unwrap_or_default();
     if is_pty_mode(request.mode.as_deref()) {
-        return prepare_pty_launch(state, name, request).await;
+        let ws = state.workspaces.clone();
+        return ws
+            .executions
+            .run(&ws.closing, prepare_pty_launch(state, name, request))
+            .await;
     }
     let execution = match execution_request_options(
         request.mode.as_deref(),
@@ -524,20 +505,24 @@ async fn launch_run(
     .await
 }
 
-async fn run(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    let request: RunRequest = match authorize_action(&state, &headers, "run").await {
+async fn run(Extension(state): Extension<AppState>, body: Bytes) -> Response {
+    let request: RunRequest = match state.allow("run") {
         Ok(()) => match parse_body(&body, ErrorCode::InvalidRequest) {
             Ok(request) => request,
             Err(err) => return err.into_response(),
         },
-        Err(err) => return err.into_response(),
+        Err(err) => return operation_error_response(err),
     };
     if let Err(err) = validate_run_command(&request.command) {
         return err.into_response();
     }
     let context = request.context.clone().unwrap_or_default();
     if is_pty_mode(request.mode.as_deref()) {
-        return prepare_pty_run(state, request).await;
+        let ws = state.workspaces.clone();
+        return ws
+            .executions
+            .run(&ws.closing, prepare_pty_run(state, request))
+            .await;
     }
     let execution = match execution_request_options(
         request.mode.as_deref(),
@@ -548,7 +533,7 @@ async fn run(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> 
         Err(err) => return err.into_response(),
     };
     let operation = GatewayOperation::Run {
-        target: request.target,
+        target: state.target(request.target),
         session_id: request.session_id,
         cwd: request.cwd,
         command: request.command,
@@ -565,29 +550,33 @@ async fn run(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> 
 }
 
 async fn pty_attach(
-    State(state): State<AppState>,
+    State(state): State<Workspaces>,
     Path(pty_id): Path<String>,
     ws: WebSocketUpgrade,
 ) -> Response {
     // PTY attach intentionally uses a short-lived single-use lease token as the
     // WebSocket capability instead of bearer auth headers; browser clients send
     // that token in the first frame after upgrade.
-    if !state.pty_leases.contains(&pty_id).await {
+    if !state.contains(&pty_id).await {
         return HttpError::not_found("pty lease not found").into_response();
     }
-    ws.on_upgrade(move |socket| {
-        handle_pty_socket(state.pty_leases, state.pty_shutdown, pty_id, socket)
-    })
+    let permit = match state.sockets.acquire(&state.closing) {
+        Ok(permit) => permit,
+        Err(err) => return err.into_response(),
+    };
+    ws.max_frame_size(MAX_WS_BINARY_BYTES)
+        .max_message_size(MAX_WS_BINARY_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            handle_pty_socket(state, pty_id, socket).await;
+        })
 }
 
-async fn handle_pty_socket(
-    leases: Arc<PtyLeaseManager>,
-    pty_shutdown: PtyShutdown,
-    pty_id: String,
-    mut socket: WebSocket,
-) {
-    let _active = pty_shutdown.track_active();
-    let auth = read_pty_auth_frame(&mut socket, pty_shutdown.subscribe()).await;
+async fn handle_pty_socket(state: Workspaces, pty_id: String, mut socket: WebSocket) {
+    let auth = tokio::select! {
+        _ = state.closing.cancelled() => return,
+        auth = read_pty_auth_frame(&mut socket) => auth,
+    };
     let token = match auth {
         Ok(token) => token,
         Err(err) => {
@@ -596,55 +585,41 @@ async fn handle_pty_socket(
             return;
         }
     };
-    let Some(lease) = leases.consume_if_token(&pty_id, &token).await else {
+    let Some(lease) = state.consume_if_token(&pty_id, &token).await else {
         let _ = send_ws_error(&mut socket, ErrorCode::Unauthorized, "unauthorized").await;
         let _ = socket.send(Message::Close(None)).await;
         return;
     };
-    run_attached_pty(lease, socket, pty_shutdown.subscribe()).await;
+    run_attached_pty(lease, socket, &state.closing).await;
 }
 
-async fn read_pty_auth_frame(
-    socket: &mut WebSocket,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<String, HttpError> {
-    match tokio::time::timeout(PTY_ATTACH_AUTH_TIMEOUT, async {
+async fn read_pty_auth_frame(socket: &mut WebSocket) -> Result<String, HttpError> {
+    tokio::time::timeout(PTY_ATTACH_AUTH_TIMEOUT, async {
         loop {
-            if *shutdown.borrow() {
-                return Err(HttpError::unauthorized("pty attach canceled by shutdown"));
-            }
-            tokio::select! {
-                message = socket.recv() => {
-                    match message {
-                        Some(Ok(Message::Text(text))) => return parse_pty_auth(&text),
-                        Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
-                        Some(Ok(_)) => {
-                            return Err(HttpError::unauthorized("first pty message must be auth"));
-                        }
-                        Some(Err(err)) => return Err(HttpError::unauthorized(err.to_string())),
-                        None => return Err(HttpError::unauthorized("pty attach closed before auth")),
-                    }
+            match socket.recv().await {
+                Some(Ok(Message::Text(text))) => return parse_pty_auth(&text),
+                Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                Some(Ok(_)) => {
+                    return Err(HttpError::unauthorized("first pty message must be auth"));
                 }
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        return Err(HttpError::unauthorized("pty attach canceled by shutdown"));
-                    }
-                }
+                Some(Err(_)) => return Err(HttpError::invalid_request("invalid WebSocket frame")),
+                None => return Err(HttpError::unauthorized("pty attach closed before auth")),
             }
         }
     })
     .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(HttpError::unauthorized("pty attach auth timed out")),
-    }
+    .unwrap_or_else(|_| Err(HttpError::unauthorized("pty attach auth timed out")))
 }
 
 async fn run_attached_pty(
     lease: PreparedPtyLease,
     mut socket: WebSocket,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: &CancellationToken,
 ) {
+    if shutdown.is_cancelled() {
+        cancel_lease(lease).await;
+        return;
+    }
     let ready = lease.execution.ready().clone();
     let launch = lease.execution.launch_name().map(str::to_string);
     let mut pty = match lease.execution.spawn_pty(lease.terminal) {
@@ -675,40 +650,43 @@ async fn run_attached_pty(
         "target_mode": ready.mode,
         "launch": launch,
     });
-    if socket
-        .send(Message::Text(ready_payload.to_string().into()))
-        .await
-        .is_err()
-    {
-        let _ = pty.terminate().await;
-        drop(pty);
-        finish_pty_lease(
-            lease,
-            Ok(ExecutionOutcome::new(130)),
-            SessionOutcome::Canceled,
-        )
-        .await;
-        return;
+    // Select over the whole relay. A blocked input, resize or socket write must
+    // not hide shutdown. Cancellation and lease cleanup run outside that race.
+    let completion = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => None,
+        result = relay_pty(&mut socket, &mut pty, ready_payload) => result,
+    };
+    match completion {
+        Some((result, outcome)) => {
+            drop(pty);
+            finish_pty_lease(lease, result, outcome).await;
+        }
+        None => {
+            let _ = pty.terminate().await;
+            drop(pty);
+            cancel_lease(lease).await;
+        }
     }
+}
 
-    let mut outcome = SessionOutcome::Canceled;
-    let mut result = Ok(ExecutionOutcome::new(130));
+async fn relay_pty(
+    socket: &mut WebSocket,
+    pty: &mut ContainerPtySession,
+    ready: serde_json::Value,
+) -> Option<(anyhow::Result<ExecutionOutcome>, SessionOutcome)> {
+    socket
+        .send(Message::Text(ready.to_string().into()))
+        .await
+        .ok()?;
     let mut output_open = true;
-    if *shutdown.borrow() {
-        tracing::info!("pty session started after shutdown; terminating immediately");
-        cancel_pty_session(&pty).await;
-        drop(pty);
-        finish_pty_lease(lease, result, outcome).await;
-        return;
-    }
     loop {
         tokio::select! {
             output = pty.output.recv(), if output_open => {
                 match output {
                     Some(bytes) => {
                         if socket.send(Message::Binary(bytes.into())).await.is_err() {
-                            cancel_pty_session(&pty).await;
-                            break;
+                            return None;
                         }
                     }
                     None => {
@@ -716,26 +694,11 @@ async fn run_attached_pty(
                     }
                 }
             }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    tracing::info!("pty session observed http shutdown; terminating");
-                    cancel_pty_session(&pty).await;
-                    break;
-                }
-            }
             message = socket.recv() => {
                 match message {
                     Some(Ok(Message::Binary(bytes))) => {
-                        if bytes.len() > MAX_WS_BINARY_BYTES {
-                            let _ = send_ws_error(&mut socket, ErrorCode::InvalidRequest, "pty input message is too large").await;
-                            continue;
-                        }
                         if pty.input.send(bytes.to_vec()).await.is_err() {
-                            let _ = pty.terminate().await;
-                            let (exit_result, exit_outcome) = finish_pty_exit(&mut socket, &mut pty).await;
-                            result = exit_result;
-                            outcome = exit_outcome;
-                            break;
+                            return None;
                         }
                     }
                     Some(Ok(Message::Text(text))) => {
@@ -748,48 +711,36 @@ async fn run_attached_pty(
                                         }
                                         Ok(None) => {}
                                         Err(err) => {
-                                            let _ = send_ws_error(&mut socket, err.code, err.message).await;
+                                            let _ = send_ws_error(socket, err.code, err.message).await;
                                         }
                                     }
                                 }
                                 PtyClientControl::Close => {
-                                    cancel_pty_session(&pty).await;
-                                    break;
+                                    return None;
                                 }
                                 PtyClientControl::Auth { .. } => {
-                                    let _ = send_ws_error(&mut socket, ErrorCode::InvalidRequest, "auth is only valid as the first pty message").await;
+                                    let _ = send_ws_error(socket, ErrorCode::InvalidRequest, "auth is only valid as the first pty message").await;
                                 }
                             },
                             Err(err) => {
-                                let _ = send_ws_error(&mut socket, err.code, err.message).await;
+                                let _ = send_ws_error(socket, err.code, err.message).await;
                             }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => {
-                        cancel_pty_session(&pty).await;
-                        break;
+                        return None;
                     }
                     Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
                     Some(Err(_)) => {
-                        cancel_pty_session(&pty).await;
-                        break;
+                        return None;
                     }
                 }
             }
             exit = &mut pty.exit => {
-                (result, outcome) = handle_pty_exit(&mut socket, &mut pty.output, exit).await;
-                break;
+                return Some(handle_pty_exit(socket, &mut pty.output, exit).await);
             }
         }
     }
-    drop(pty);
-    finish_pty_lease(lease, result, outcome).await;
-}
-
-async fn cancel_pty_session(pty: &ContainerPtySession) {
-    tracing::info!("canceling pty session");
-    let _ = pty.terminate().await;
-    tracing::info!("pty session cancel request complete");
 }
 
 async fn drain_pty_output(
@@ -801,16 +752,6 @@ async fn drain_pty_output(
             Ok(Some(bytes)) => socket.send(Message::Binary(bytes.into())).await?,
             Ok(None) | Err(_) => return Ok(()),
         }
-    }
-}
-
-async fn finish_pty_exit(
-    socket: &mut WebSocket,
-    pty: &mut ContainerPtySession,
-) -> (anyhow::Result<ExecutionOutcome>, SessionOutcome) {
-    match (&mut pty.exit).await {
-        Ok(exit) => handle_pty_exit(socket, &mut pty.output, Ok(exit)).await,
-        Err(err) => handle_pty_exit(socket, &mut pty.output, Err(err)).await,
     }
 }
 
@@ -864,23 +805,20 @@ async fn prepare_pty_run(state: AppState, request: RunRequest) -> Response {
         Ok(terminal) => terminal,
         Err(err) => return err.into_response(),
     };
-    let prepared = match prepare_run_execution_with_config(
-        (*state.config).clone(),
-        request.target,
-        request.session_id,
-        request.cwd,
-        request.command,
-        request.context.unwrap_or_default(),
-    )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(err) => return operation_error_response(err),
-    };
-    match state.pty_leases.insert(prepared, terminal).await {
-        Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
-        Err(err) => internal_operation_error_response(err, "PTY run lease creation failed"),
-    }
+    state
+        .workspaces
+        .prepare_pty(
+            terminal,
+            prepare_run_execution_with_config(
+                (*state.config).clone(),
+                state.target(request.target),
+                request.session_id,
+                request.cwd,
+                request.command,
+                request.context.unwrap_or_default(),
+            ),
+        )
+        .await
 }
 
 async fn prepare_pty_launch(state: AppState, name: String, request: LaunchRunRequest) -> Response {
@@ -891,23 +829,20 @@ async fn prepare_pty_launch(state: AppState, name: String, request: LaunchRunReq
         Ok(terminal) => terminal,
         Err(err) => return err.into_response(),
     };
-    let prepared = match prepare_launch_execution_with_config(
-        (*state.config).clone(),
-        &name,
-        request.session_id,
-        request.vars.unwrap_or_default(),
-        request.args.unwrap_or_default(),
-        request.context.unwrap_or_default(),
-    )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(err) => return operation_error_response(err),
-    };
-    match state.pty_leases.insert(prepared, terminal).await {
-        Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
-        Err(err) => internal_operation_error_response(err, "PTY launch lease creation failed"),
-    }
+    state
+        .workspaces
+        .prepare_pty(
+            terminal,
+            prepare_launch_execution_with_config(
+                (*state.config).clone(),
+                &name,
+                request.session_id,
+                request.vars.unwrap_or_default(),
+                request.args.unwrap_or_default(),
+                request.context.unwrap_or_default(),
+            ),
+        )
+        .await
 }
 
 async fn execute_http_execution(
@@ -917,43 +852,15 @@ async fn execute_http_execution(
     mode: OperationMode,
     context: RuntimeContext,
 ) -> Response {
-    if mode == OperationMode::Wait {
-        return execute_http_wait(state, operation, output_formats, context).await;
-    }
-    execute_http_execution_direct(state.config, operation, output_formats, context, None).await
-}
-
-async fn execute_http_wait(
-    state: AppState,
-    operation: GatewayOperation,
-    output_formats: OutputFormats,
-    context: RuntimeContext,
-) -> Response {
-    let (cancel, active) = state.wait_shutdown.register();
-    let guard = OperationCancelGuard {
-        token: cancel.clone(),
-    };
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let _active = active;
-        let response = execute_http_execution_direct(
-            state.config,
-            operation,
-            output_formats,
-            context,
-            Some(cancel),
+    let ws = state.workspaces;
+    let cancel = (mode == OperationMode::Wait).then(|| ws.cancel_waits.child_token());
+    let _disconnect = cancel.clone().map(CancellationToken::drop_guard);
+    ws.executions
+        .run(
+            &ws.closing,
+            execute_http_execution_direct(state.config, operation, output_formats, context, cancel),
         )
-        .await;
-        let _ = tx.send(response);
-    });
-    let response = match rx.await {
-        Ok(response) => response,
-        Err(_) => {
-            HttpError::operation_failed("operation task ended without a response").into_response()
-        }
-    };
-    drop(guard);
-    response
+        .await
 }
 
 async fn execute_http_execution_direct(
@@ -974,45 +881,29 @@ async fn execute_http_execution_direct(
     }
 }
 
-async fn not_found(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    uri: axum::http::Uri,
-) -> Response {
-    if !uri.path().starts_with("/api/v1/") {
-        return HttpError::not_found("route not found").into_response();
-    }
-    match authorize(&state, &headers).await {
-        Ok(()) => HttpError::not_found("route not found").into_response(),
-        Err(err) => err.into_response(),
-    }
-}
-
 async fn handle_metadata(
-    state: AppState,
-    headers: HeaderMap,
+    state: &AppState,
     action: &'static str,
     operation: impl FnOnce() -> Result<(GatewayOperation, RuntimeContext), HttpError>,
 ) -> Response {
-    let (operation, context) = match authorize_action(&state, &headers, action).await {
+    let (operation, context) = match state.allow(action) {
         Ok(()) => match operation() {
             Ok(operation) => operation,
             Err(err) => return err.into_response(),
         },
-        Err(err) => return err.into_response(),
+        Err(err) => return operation_error_response(err),
     };
-    match execute_operation(
-        (*state.config).clone(),
-        Origin::Http,
-        operation,
-        context,
-        None,
-    )
-    .await
-    {
-        Ok(result) => metadata_result_response(result),
-        Err(err) => operation_error_response(err),
-    }
+    let cfg = state.config.clone();
+    state
+        .workspaces
+        .metadata
+        .run(&state.workspaces.closing, async move {
+            match execute_operation((*cfg).clone(), Origin::Http, operation, context, None).await {
+                Ok(result) => metadata_result_response(result),
+                Err(err) => operation_error_response(err),
+            }
+        })
+        .await
 }
 
 #[derive(Debug)]
@@ -1556,4 +1447,4 @@ impl<'de> Visitor<'de> for LaunchVarsVisitor {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

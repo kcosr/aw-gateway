@@ -7,7 +7,10 @@ fn bundled_helper_uses_real_executable_and_fails_closed_on_invalid_paths() {
     let prefix = f.path("moved package");
     let gateway = prefix.join("bin/aw-gateway");
     fs::create_dir_all(gateway.parent().unwrap()).unwrap();
-    fs::copy(assert_cmd::cargo::cargo_bin!("aw-gateway"), &gateway).unwrap();
+    test_support::write_executable_fixture(
+        &gateway,
+        fs::read(assert_cmd::cargo::cargo_bin!("aw-gateway")).unwrap(),
+    );
     let alias = f.path("gateway-link");
     symlink(&gateway, &alias).unwrap();
     let up = || {
@@ -70,7 +73,7 @@ container_mounts = [{{ source = {prefix:?}, target = "/input", mode = "ro" }}]
 
 // On Linux, current_exe() returns a path ending in " (deleted)" after an
 // atomic replacement. The first request can arrive after the upgrade.
-#[cfg(all(target_os = "linux", not(feature = "peer")))]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn replacing_gateway_before_first_http_up_keeps_mixed_config_usable() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -79,19 +82,26 @@ async fn replacing_gateway_before_first_http_up_keeps_mixed_config_usable() {
     let gateway = f.path("bin/aw-gateway");
     fs::create_dir(f.path("bin")).unwrap();
     fs::create_dir(f.path("guest")).unwrap();
-    fs::copy(assert_cmd::cargo::cargo_bin!("aw-gateway"), &gateway).unwrap();
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    test_support::write_executable_fixture(
+        &gateway,
+        fs::read(assert_cmd::cargo::cargo_bin!("aw-gateway")).unwrap(),
+    );
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     f.change(
         "[modal]",
         &format!(
             r#"
 [http]
-enabled = true
 listen = "{address}"
-enabled_actions = ["up"]
+max_sessions = 2
+idle_timeout = "30s"
+max_lifetime = "5m"
+command_timeout = "1m"
+[http.callers.operator]
+workspace_targets = ["default"]
+workspace_actions = ["up"]
+max_sessions = 1
+token_hashes = ["14a4a15ebe4559b69708ced6f8e4db20afb434dd506e6ea258e0c16ef71f2ef6"]
 
 [runtime]
 type = "podman"
@@ -110,7 +120,12 @@ stop_when_idle = false
             f.path("work")
         ),
     );
-    let mut command = f.command_at(&gateway, &["http"]);
+    // Listener context belongs to logging. Workspace requests have their own context.
+    f.change(
+        &format!("{:?}", f.path("logs")),
+        &format!("{:?}", f.path("logs/{context.tenant}")),
+    );
+    let mut command = f.command_at(&gateway, &["--context", "tenant=ops", "http"]);
     command
         .env("AW_GATEWAY_FIXTURE_ROOT", f.path(""))
         .env("AW_GATEWAY_FIXTURE_RUNTIME", "podman");
@@ -128,7 +143,7 @@ stop_when_idle = false
         };
         fs::remove_file(gateway).unwrap();
         let body = r#"{"target":"default"}"#;
-        let request = format!("POST /api/v1/up HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let request = format!("POST /api/v2/workspaces/up HTTP/1.1\r\nAuthorization: Bearer bundle-key\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         socket.write_all(request.as_bytes()).await.unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).await.unwrap();
@@ -137,4 +152,5 @@ stop_when_idle = false
     server.kill().await.unwrap();
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     assert!(f.path("container").is_file());
+    assert!(f.path("logs/ops").is_dir());
 }

@@ -65,6 +65,11 @@ pub struct Caller {
     pub max_sessions: usize,
     #[serde(default)]
     pub profiles: Vec<String>,
+    /// Named local container targets visible to this caller over the workspace API.
+    #[serde(default)]
+    pub workspace_targets: Vec<String>,
+    #[serde(default)]
+    pub workspace_actions: Vec<String>,
     /// Lowercase hexadecimal SHA-256 of each accepted bearer key.
     #[serde(default)]
     pub token_hashes: Vec<String>,
@@ -75,6 +80,8 @@ impl std::fmt::Debug for Caller {
         f.debug_struct("Caller")
             .field("max_sessions", &self.max_sessions)
             .field("profiles", &self.profiles)
+            .field("workspace_targets", &self.workspace_targets)
+            .field("workspace_actions", &self.workspace_actions)
             .field(
                 "token_hashes",
                 &format_args!("<{} redacted>", self.token_hashes.len()),
@@ -173,10 +180,6 @@ impl Settings {
             "http.command_timeout must not exceed http.max_lifetime"
         );
         ensure!(
-            !self.profiles.is_empty(),
-            "http.profiles must define at least one profile"
-        );
-        ensure!(
             !self.callers.is_empty(),
             "http.callers must define at least one caller"
         );
@@ -195,9 +198,29 @@ impl Settings {
                 "{owner}.max_sessions must be between 1 and http.max_sessions"
             );
             ensure!(
-                !caller.profiles.is_empty(),
-                "{owner} must list at least one profile"
+                !caller.profiles.is_empty() || !caller.workspace_targets.is_empty(),
+                "{owner} must list at least one profile or workspace target"
             );
+            ensure!(
+                caller.workspace_targets.is_empty() == caller.workspace_actions.is_empty(),
+                "{owner} must set workspace_actions and workspace_targets together"
+            );
+            for name in unique(&owner, "workspace_targets", &caller.workspace_targets)? {
+                ensure!(
+                    cfg.targets.containers.contains_key(name),
+                    "{owner} workspace target {name:?} must be a local container"
+                );
+                ensure!(
+                    !self.profiles.values().any(|p| p.target == name),
+                    "{owner} workspace target {name:?} is reserved for managed builds"
+                );
+            }
+            for action in unique(&owner, "workspace_actions", &caller.workspace_actions)? {
+                ensure!(
+                    crate::action::is_http_action_name(action),
+                    "{owner} unknown workspace action {action:?}"
+                );
+            }
             for profile in unique(&owner, "profiles", &caller.profiles)? {
                 ensure!(
                     self.profiles.contains_key(profile),
@@ -1114,5 +1137,32 @@ vars.goal = { type = "enum", values = ["all", "test"], default = "all" }
         }
         let long = format!(r#"{{"argv":[{}]}}"#, vec!["\"x\""; MAX_ARGS + 1].join(","));
         assert!(run(shell, &long).is_err());
+    }
+
+    #[test]
+    fn workspace_grants_require_exact_local_targets_and_actions_separate_from_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = gateway(dir.path(), RECIPES);
+        for (targets, actions, ok) in [
+            (vec!["other"], vec!["launch", "targets"], true),
+            (vec!["build"], vec!["targets"], false),
+            (vec!["missing"], vec!["targets"], false),
+            (vec!["other"], vec!["invalid"], false),
+            (vec!["other"], vec!["run", "run"], false),
+            (vec!["other", "other"], vec!["targets"], false),
+            (vec![], vec!["targets"], false),
+            (vec!["other"], vec![], false),
+        ] {
+            let mut policy = settings(&sample(""));
+            let caller = policy.callers.get_mut("ci").unwrap();
+            caller.workspace_targets = targets.into_iter().map(String::from).collect();
+            caller.workspace_actions = actions.into_iter().map(String::from).collect();
+            assert_eq!(
+                policy.validate(&cfg).is_ok(),
+                ok,
+                "{caller:?}",
+                caller = policy.callers["ci"]
+            );
+        }
     }
 }

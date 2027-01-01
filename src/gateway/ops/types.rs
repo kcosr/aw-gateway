@@ -492,7 +492,6 @@ impl CanonicalLaunchVarValue {
         Self::Boolean(value)
     }
 
-    #[cfg(any(not(feature = "peer"), test))]
     pub(in crate::gateway) fn from_json_number(
         key: &str,
         integer: Option<i64>,

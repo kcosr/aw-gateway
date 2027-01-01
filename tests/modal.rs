@@ -7,7 +7,6 @@ mod bundle;
 mod lifecycle;
 #[path = "modal/networking.rs"]
 mod networking;
-#[cfg(feature = "peer")]
 #[path = "modal/peer.rs"]
 mod peer;
 #[path = "modal/resource_recovery.rs"]
@@ -28,8 +27,22 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+/// A free port below the ephemeral range, so that no outgoing connection can
+/// take it while the server restarts.
+fn free_port() -> u16 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    (0..12_000)
+        .map(|_| {
+            let offset = std::process::id().wrapping_mul(37) + NEXT.fetch_add(1, Ordering::Relaxed);
+            20_000 + (offset % 12_000) as u16
+        })
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("no free port")
+}
 
 const UP: &[&str] = &["up", "builder", "--session-id", "job"];
 const STATUS: &[&str] = &["status", "builder", "--session-id", "job"];

@@ -25,7 +25,7 @@ from the checkout or package root unless a guide says otherwise.
   and validated inputs.
 - [HTTP API](http-api.md) covers listener setup, permissions, requests,
   responses and WebSocket terminals for container targets.
-- [Peer builds](guides/peer-builds.md) covers the experimental session API
+- [Peer builds](guides/peer-builds.md) covers the session API
   for Podman and Modal, including uploads, remote commands and downloads.
 
 ## Configure and operate Gateway

@@ -51,8 +51,8 @@ container. Status and teardown stay available to resolve conflicts.
 
 The host CLI has the authority to spend money, run arbitrary commands
 and discard the disk. Only trusted operators and agents should have access.
-SSH and the standard HTTP API cannot use Modal. The experimental
-[peer build](peer-builds.md#build-on-modal) can export named profiles.
+To grant remote access, export a [Modal build profile](peer-builds.md#build-on-modal).
+SSH dispatch and direct HTTP workspace operations exclude Modal targets.
 A peer client can detach while the service continues to run the foreground
 command. The guest has no Gateway agent, OIDC identity injection, SSH,
 interactive shell, PTY, persistent volume or snapshot.

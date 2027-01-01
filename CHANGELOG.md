@@ -2,7 +2,26 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- One [HTTP API](docs/http-api.md) now serves workspace actions and builds.
+  Replace the old shared or anonymous listener with named caller keys and
+  target grants. Use one listener per Gateway state directory and separate
+  callers for different permissions. Move workspace requests to
+  `/api/v2/workspaces/` and read error codes from `error`. The listener
+  now accepts 32 concurrent workspace execution requests. Retry after
+  another request finishes if you receive HTTP 429.
+  The standard binary includes both Podman and
+  Modal peer builds. This supersedes the build instructions in the #5
+  and #6 entries below. Remove `--features peer` from build scripts.
+  ([#10](https://github.com/kcosr/aw-gateway/pull/10))
+
 ### Added
+
+- List live builds with `status farm --all --json` or `GET /api/v2/sessions`.
+  Select ephemeral containers over SSH with `up` and `status` using the
+  same `--session-id` as `run` and `stop`.
+  ([#10](https://github.com/kcosr/aw-gateway/pull/10))
 
 - Send remote builds to an offline [Modal sandbox](docs/guides/peer-builds.md#build-on-modal)
   using the experimental `peer` build. Set `backend = "modal"` on the
@@ -23,6 +42,11 @@
   ([#3](https://github.com/kcosr/aw-gateway/pull/3))
 
 ### Fixed
+
+- Gateway keeps [workspace cleanup](docs/http-api.md#capacity-and-shutdown)
+  running after a client disconnects and allows up to 30 seconds on shutdown.
+  Long workspace commands leave room for build status and cancellation.
+  ([#10](https://github.com/kcosr/aw-gateway/pull/10))
 
 - Refuse new work when Podman cannot verify a dedicated cgroup for a
   running container with structured limits and the `cgroupfs` manager.

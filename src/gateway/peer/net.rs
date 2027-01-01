@@ -3,6 +3,7 @@
 //! Server binds an existing TCP listener (TLS required outside loopback) with
 //! bounded concurrency, handshake/header timeouts, and cooperative shutdown.
 //! Client sends one verified, non-redirecting streaming request per call.
+use super::SHUTDOWN_GRACE;
 use access_async_contracts::{AccessCancellation, BoxAccessFuture};
 use access_tls_trust::{
     TlsClientTrustPlan, TlsTrustFileSource, TlsTrustGeneration, TlsTrustLoadLimits,
@@ -33,7 +34,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const TRUST_WORK_BYTES: u64 = 64 * 1024 * 1024;
 const TRUST_DESCRIPTORS: u64 = 16;
 
@@ -85,7 +85,9 @@ where
     builder
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT);
-    let conn = builder.serve_connection(TokioIo::new(io), TowerToHyperService::new(router));
+    let conn = builder
+        .serve_connection(TokioIo::new(io), TowerToHyperService::new(router))
+        .with_upgrades();
     tokio::pin!(conn);
     tokio::select! {
         result = &mut conn => result.context("HTTP/1 connection failed"),
@@ -111,6 +113,7 @@ pub(super) async fn serve(
         }
     };
 
+    tracing::info!(address = %listener.local_addr()?, tls = tls.is_some(), "http listener started");
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connections = JoinSet::new();
 
@@ -463,6 +466,7 @@ async fn request_with_timeout(
 
 #[cfg(test)]
 mod tests {
+    mod workspaces;
     use super::*;
     use crate::config::TlsClientTrustMode;
     use axum::http::{HeaderMap, StatusCode};

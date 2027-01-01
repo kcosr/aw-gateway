@@ -78,7 +78,7 @@ explicit selection, either by name or through a named launch.
 | `[context_vars.NAME]` | [Non-secret runtime metadata](#delegated-context). |
 | `[launch_defaults]`, `[launch_templates.NAME]`, `[launches.NAME]` | [Named commands, variables and setup steps](launches.md). |
 | `[ssh_dispatch]`, `[client_config]` | [Host SSH actions and generated client aliases](ssh.md). |
-| `[http]`, `[http.auth]` | [Optional HTTP listener, actions and authentication](http-api.md). |
+| `[http]`, `[http.callers]`, `[http.profiles]` | [Optional HTTP listener, actions and authentication](http-api.md). |
 | `[identity_token]` | [Credential helper](access-flow.md#credential-helper) for new containers. |
 | `[logging]` | [Destinations, levels and rotation](#logging). |
 

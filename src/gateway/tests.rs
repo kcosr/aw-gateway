@@ -4915,7 +4915,6 @@ exit 0
     assert!(!runtime.paths.control_sockets.host_dir.exists());
 }
 
-#[cfg(not(feature = "peer"))]
 #[tokio::test]
 async fn prepared_execution_failure_runs_post_session_cleanup() {
     let dir = tempfile::tempdir().unwrap();
